@@ -8,7 +8,7 @@ import { EMPTY_BOARDUP } from '../lib/boardup';
 const PIXEL =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 
-function boardUpSnapshot(jobCreatedAt?: string) {
+function boardUpSnapshot(jobCreatedAt?: string, detailsPatch?: Partial<typeof EMPTY_BOARDUP>) {
   return buildBoardUpShareSnapshot({
     business: {
       display_name: 'Aquick Board-up',
@@ -25,10 +25,12 @@ function boardUpSnapshot(jobCreatedAt?: string) {
       website: null,
       tax_id: null,
     },
-    details: { ...EMPTY_BOARDUP, streetAddress: '123 Main St', city: 'Miramar Florida' } as unknown as Record<
-      string,
-      unknown
-    >,
+    details: {
+      ...EMPTY_BOARDUP,
+      streetAddress: '123 Main St',
+      city: 'Miramar Florida',
+      ...detailsPatch,
+    } as unknown as Record<string, unknown>,
     jobNumber: 'QB-1',
     invoiceDate: '2026-10-13',
     jobCreatedAt: jobCreatedAt ?? null,
@@ -74,6 +76,28 @@ describe('boardUpTimeline', () => {
     expect(t.startJob).toBe('');
     expect(t.endJob).toBe('');
     expect(t.timeToSite).toBe('');
+  });
+
+  it('adds call time and cancellation rows when set (Dan, Nov 7)', () => {
+    // Job input 9:00 AM local, cancelled 9:47 AM local -> 47 min (TZ-independent).
+    const inputLocal = new Date(2026, 10, 8, 9, 0, 0);
+    const snapshot = boardUpSnapshot(inputLocal.toISOString(), {
+      callTime: '2026-11-08T08:45',
+      cancelledAt: new Date(2026, 10, 8, 9, 47, 0).toISOString(),
+    });
+    const t = boardUpTimeline(snapshot, []);
+    expect(t.callTime).toContain('Nov 8, 2026');
+    expect(t.callTime).toContain('8:45 AM');
+    expect(t.cancelled).toContain('Nov 8, 2026');
+    expect(t.cancelled).toContain('9:47 AM');
+    expect(t.timeToCancellation).toBe('47 min');
+  });
+
+  it('leaves call time and cancellation blank when unset', () => {
+    const t = boardUpTimeline(boardUpSnapshot(), []);
+    expect(t.callTime).toBe('');
+    expect(t.cancelled).toBe('');
+    expect(t.timeToCancellation).toBe('');
   });
 });
 

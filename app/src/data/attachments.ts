@@ -112,6 +112,34 @@ export async function uploadBoardUpPhoto(
   return path;
 }
 
+/**
+ * Uploads the picture of the incoming call to private storage. Returns the
+ * storage path (recorded in boardup_details.callPhoto). Dan, Nov 7: the call
+ * picture is information only — a `call-photo-` path keeps it separate from
+ * boardup_details.photos, so it never enters the job photos or any PDF.
+ */
+export async function uploadBoardUpCallPhoto(
+  workspaceId: string,
+  businessId: string,
+  invoiceId: string,
+  file: File,
+): Promise<string> {
+  if (!file.type.startsWith('image/')) {
+    throw new Error(`That file (${file.type || 'unknown type'}) is not an image — photos only.`);
+  }
+  if (file.size > PHOTO_MAX_BYTES) throw new Error('Each photo must be under 10 MB.');
+  const sb = requireSupabase();
+  const ext = (file.name.split('.').pop() || 'jpg').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 4) || 'jpg';
+  const stamp = Date.now().toString(36);
+  const rand = Math.random().toString(36).slice(2, 8);
+  const path = `${workspaceId}/${businessId}/${invoiceId}/boardup/call-photo-${stamp}-${rand}.${ext}`;
+  const { error } = await sb.storage
+    .from(BUCKET)
+    .upload(path, file, { contentType: file.type || 'image/jpeg', upsert: false });
+  if (error) throw error;
+  return path;
+}
+
 /** Removes a board-up job photo from storage. */
 export async function removeBoardUpPhoto(path: string): Promise<void> {
   const sb = requireSupabase();

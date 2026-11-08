@@ -5,6 +5,7 @@ import {
   BOARDUP_FORMULA_NOTE,
   PHOTOS_PER_PDF_PAGE,
   asBoardUpDetails,
+  boardUpCancelMinutes,
   boardUpOutputRows,
   boardUpPhotoCaption,
   chunkArray,
@@ -310,12 +311,24 @@ export interface BoardUpPhotoItem {
  * - Start job: first photo's taken-at time.
  * - End job: last photo's taken-at time.
  * - Time to job site: first photo time minus job input time.
+ * - Call time (Dan, Nov 7): the call's date/time typed in by hand.
+ * - Cancelled (Dan, Nov 7): when the job was cancelled, with whole minutes
+ *   from job start (First input) to cancellation.
  * Each is '' when unknown.
  */
 export function boardUpTimeline(
   snap: InvoiceSnapshot,
   photos: BoardUpPhotoItem[],
-): { firstInput: string; startJob: string; endJob: string; timeToSite: string } {
+): {
+  firstInput: string;
+  startJob: string;
+  endJob: string;
+  timeToSite: string;
+  callTime: string;
+  cancelled: string;
+  timeToCancellation: string;
+} {
+  const d = asBoardUpDetails(snap.boardup_details);
   const withTime = photos.filter((p) => p.takenAt !== '');
   const firstInputIso = snap.job_created_at ?? snap.issued_at ?? null;
   let timeToSite = '';
@@ -326,11 +339,19 @@ export function boardUpTimeline(
       timeToSite = formatDuration(startDate.getTime() - inputDate.getTime());
     }
   }
+  let timeToCancellation = '';
+  if (d.cancelledAt && firstInputIso) {
+    const mins = boardUpCancelMinutes(firstInputIso, d.cancelledAt);
+    if (mins !== null) timeToCancellation = `${mins} min`;
+  }
   return {
     firstInput: formatIsoDateTime(firstInputIso),
     startJob: withTime.length > 0 ? withTime[0].takenAt : '',
     endJob: withTime.length > 0 ? withTime[withTime.length - 1].takenAt : '',
     timeToSite,
+    callTime: d.callTime ? formatIsoDateTime(d.callTime) : '',
+    cancelled: d.cancelledAt ? formatIsoDateTime(d.cancelledAt) : '',
+    timeToCancellation,
   };
 }
 
@@ -419,7 +440,10 @@ function BoardUpBody({
     timeline.firstInput !== '' ||
     timeline.startJob !== '' ||
     timeline.endJob !== '' ||
-    timeline.timeToSite !== '';
+    timeline.timeToSite !== '' ||
+    timeline.callTime !== '' ||
+    timeline.cancelled !== '' ||
+    timeline.timeToCancellation !== '';
   return (
     <View>
       {showTimeline && (
@@ -447,6 +471,24 @@ function BoardUpBody({
             <View style={[styles.buTimelineRow, styles.buTimelineTotal]}>
               <Text style={styles.buTimelineLabel}>Time to job site</Text>
               <Text style={styles.buTimelineTotalValue}>{timeline.timeToSite}</Text>
+            </View>
+          )}
+          {timeline.callTime !== '' && (
+            <View style={styles.buTimelineRow}>
+              <Text style={styles.buTimelineLabel}>Call time</Text>
+              <Text style={styles.buTimelineValue}>{timeline.callTime}</Text>
+            </View>
+          )}
+          {timeline.cancelled !== '' && (
+            <View style={styles.buTimelineRow}>
+              <Text style={styles.buTimelineLabel}>Cancelled</Text>
+              <Text style={styles.buTimelineValue}>{timeline.cancelled}</Text>
+            </View>
+          )}
+          {timeline.timeToCancellation !== '' && (
+            <View style={[styles.buTimelineRow, styles.buTimelineTotal]}>
+              <Text style={styles.buTimelineLabel}>Time to cancellation</Text>
+              <Text style={styles.buTimelineTotalValue}>{timeline.timeToCancellation}</Text>
             </View>
           )}
         </View>

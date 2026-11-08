@@ -1104,6 +1104,7 @@ export default function InvoiceEditor() {
                 getDraftId={() => draftIdRef.current}
                 ensureDraft={ensureDraftForPhotos}
                 onPhotosCommitted={(d) => void saveBoardUpDetailsNow(d)}
+                onDetailsCommitted={(d) => void saveBoardUpDetailsNow(d)}
                 onChange={(d) => {
                   setBoardUp(d);
                   markDirty();

@@ -3,6 +3,7 @@ import {
   BOARDUP_FORMULA_NOTE,
   EMPTY_BOARDUP,
   asBoardUpDetails,
+  boardUpCancelMinutes,
   boardUpPhotoCaption,
   boardUpFilenameBase,
   boardUpFileDate,
@@ -468,7 +469,7 @@ describe('buildBoardUpCsv', () => {
     ]);
     const lines = csv.split('\n');
     expect(lines[0]).toBe(
-      'Job,Done,Date and time,City name,Address,City and state,Phone number,Case,Requesting officer and badge,Structure type,Type of board up,When needed,Crew,Caller,Openings,Measurements,Locks,Sheets est.,Notes,Two by Fours,Invoiced',
+      'Job,Done,Date and time,City name,Address,City and state,Phone number,Case,Requesting officer and badge,Structure type,Type of board up,When needed,Crew,Caller,Openings,Measurements,Locks,Sheets est.,Notes,Two by Fours,Invoiced,Call time,Cancelled',
     );
     expect(lines).toHaveLength(2);
     expect(lines[1]).toContain('QB-12,Yes,');
@@ -647,6 +648,70 @@ describe('two by fours (Dan crew-entry update, Oct 26, 2026)', () => {
     expect(rows['Job details']).toContain('Two by Fours total: 2 · Total lineal feet: 16');
     expect(rows['Job details']).toContain('1 sheets est.');
     expect(twoByFourSummaryLines({ ...EMPTY_BOARDUP, twoByFours: [] })).toEqual([]);
+  });
+});
+
+describe('Dan Nov 7 features: call picture, call time, cancel with time', () => {
+  it('keeps the call picture, call time, and cancelled timestamp on round trip, defaulting to blank', () => {
+    expect(EMPTY_BOARDUP.callPhoto).toBe('');
+    expect(EMPTY_BOARDUP.callTime).toBe('');
+    expect(EMPTY_BOARDUP.cancelledAt).toBe('');
+    const d = asBoardUpDetails({
+      callPhoto: 'w/b/1/boardup/call-photo-x.jpg',
+      callTime: '2026-11-07T12:07',
+      cancelledAt: '2026-11-08T10:00:00.000Z',
+    });
+    expect(d.callPhoto).toBe('w/b/1/boardup/call-photo-x.jpg');
+    expect(d.callTime).toBe('2026-11-07T12:07');
+    expect(d.cancelledAt).toBe('2026-11-08T10:00:00.000Z');
+    const junk = asBoardUpDetails({ callPhoto: 42, callTime: null, cancelledAt: {} });
+    expect(junk.callPhoto).toBe('');
+    expect(junk.callTime).toBe('');
+    expect(junk.cancelledAt).toBe('');
+  });
+
+  it('computes whole minutes from job start to cancellation', () => {
+    expect(boardUpCancelMinutes('2026-11-08T09:00:00.000Z', '2026-11-08T09:47:30.000Z')).toBe(47);
+    expect(boardUpCancelMinutes('2026-11-08T09:00:00.000Z', '2026-11-08T09:00:00.000Z')).toBe(0);
+    expect(boardUpCancelMinutes(null, '2026-11-08T09:47:00.000Z')).toBeNull();
+    expect(boardUpCancelMinutes(undefined, '2026-11-08T09:47:00.000Z')).toBeNull();
+    expect(boardUpCancelMinutes('2026-11-08T09:00:00.000Z', '')).toBeNull();
+    expect(boardUpCancelMinutes('not a date', '2026-11-08T09:47:00.000Z')).toBeNull();
+    expect(boardUpCancelMinutes('2026-11-08T09:00:00.000Z', 'not a date')).toBeNull();
+    // Cancellation before the job started is not a real duration.
+    expect(boardUpCancelMinutes('2026-11-08T10:00:00.000Z', '2026-11-08T09:00:00.000Z')).toBeNull();
+  });
+
+  it('keeps the call picture and call time out of the SMS text and email summary', () => {
+    const d = {
+      ...EMPTY_BOARDUP,
+      callPhoto: 'w/b/1/boardup/call-photo-x.jpg',
+      callTime: '2026-11-07T12:07',
+      cancelledAt: '2026-11-08T10:00:00.000Z',
+      streetAddress: '123 Main St',
+    };
+    const sms = buildBoardUpSmsText(d, { jobDateTime: '2026-11-07T12:00:00' });
+    expect(sms).not.toContain('call-photo');
+    expect(sms).not.toContain('12:07');
+    const summary = buildBoardUpSummary(d, 'QB-9', { jobDateTime: '2026-11-07T12:00:00' });
+    expect(summary).not.toContain('call-photo');
+    expect(summary).not.toContain('12:07');
+  });
+
+  it('exports call time and cancellation in the CSV, blank when unset', () => {
+    const csv = buildBoardUpCsv([
+      {
+        jobNumber: 'QB-14',
+        completed: false,
+        createdAt: '2026-11-07T12:00:00',
+        details: { ...EMPTY_BOARDUP, callTime: '2026-11-07T12:07', cancelledAt: '2026-11-07T13:00:00.000Z' },
+      },
+      { jobNumber: 'QB-15', completed: false, createdAt: '2026-11-07T12:00:00', details: { ...EMPTY_BOARDUP } },
+    ]);
+    const lines = csv.split('\n');
+    expect(lines[0]).toContain('Call time,Cancelled');
+    expect(lines[1]).toContain('11/7/2026');
+    expect(lines[2].endsWith(',,')).toBe(true);
   });
 });
 

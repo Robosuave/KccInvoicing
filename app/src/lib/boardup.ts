@@ -14,6 +14,19 @@ export interface BoardUpDetails {
   otherCustomerName: string;
   /** Who called the job in (Dan's crew-entry "Caller name"). */
   callerName: string;
+  /**
+   * Dan, Nov 7: picture of the incoming call, saved with the job for
+   * information only. Deliberately NOT part of `photos` — it never enters
+   * the job photos, the Pictures PDF, or any other PDF. Storage path in
+   * the invoice-attachments bucket, '' when none.
+   */
+  callPhoto: string;
+  /**
+   * Dan, Nov 7: date and time of the incoming call, typed in by hand, so
+   * the real call time is recorded even when the picture is added later.
+   * `datetime-local` value ("YYYY-MM-DDTHH:mm"), '' when unset.
+   */
+  callTime: string;
   streetAddress: string;
   city: string;
   /** State for the property address (Dan's crew-entry "State", prefilled Florida). */
@@ -70,6 +83,12 @@ export interface BoardUpDetails {
   acMeasurements: string[];
   /** Dan's Oct 26 "Mark invoiced" flag: green Invoiced badge on the job card. */
   invoiced: boolean;
+  /**
+   * Dan, Nov 7: ISO timestamp of when the job was cancelled, '' when the
+   * job is not cancelled. Whole minutes from job start (invoice created_at)
+   * to cancellation are computed from this — see boardUpCancelMinutes.
+   */
+  cancelledAt: string;
 }
 
 /** One two-by-four line: standard size or Custom with its own lineal feet. */
@@ -147,6 +166,8 @@ export const EMPTY_BOARDUP: BoardUpDetails = {
   cityName: '',
   otherCustomerName: '',
   callerName: '',
+  callPhoto: '',
+  callTime: '',
   streetAddress: '',
   city: '',
   state: 'Florida',
@@ -183,6 +204,7 @@ export const EMPTY_BOARDUP: BoardUpDetails = {
   garageMeasurements: [],
   acMeasurements: [],
   invoiced: false,
+  cancelledAt: '',
 };
 
 export const CITY_NAME_OPTIONS = [
@@ -643,6 +665,27 @@ function fmtDateTime(v: string): string {
   });
 }
 
+/** Display form of an ISO / datetime-local timestamp, '—' when blank or invalid. */
+export function formatBoardUpDateTime(v: string): string {
+  return fmtDateTime(v);
+}
+
+/**
+ * Dan, Nov 7: whole minutes from when the job started (invoice created_at,
+ * the timeline's "First input") to when it was cancelled. Null when either
+ * timestamp is missing or invalid, or the cancellation predates the start.
+ */
+export function boardUpCancelMinutes(
+  jobStartIso: string | null | undefined,
+  cancelledAt: string,
+): number | null {
+  if (!jobStartIso || !cancelledAt) return null;
+  const start = new Date(jobStartIso).getTime();
+  const cancelled = new Date(cancelledAt).getTime();
+  if (Number.isNaN(start) || Number.isNaN(cancelled) || cancelled < start) return null;
+  return Math.floor((cancelled - start) / 60000);
+}
+
 export interface BoardUpOutputOptions {
   /** ISO timestamp of when the job came in (invoice created_at); defaults to now. */
   jobDateTime?: string | null;
@@ -749,7 +792,7 @@ export function buildBoardUpCsv(rows: BoardUpCsvRow[]): string {
     'Job', 'Done', 'Date and time', 'City name', 'Address', 'City and state',
     'Phone number', 'Case', 'Requesting officer and badge', 'Structure type',
     'Type of board up', 'When needed', 'Crew', 'Caller', 'Openings', 'Measurements',
-    'Locks', 'Sheets est.', 'Notes', 'Two by Fours', 'Invoiced',
+    'Locks', 'Sheets est.', 'Notes', 'Two by Fours', 'Invoiced', 'Call time', 'Cancelled',
   ];
   const lines = [header.join(',')];
   for (const r of rows) {
@@ -784,6 +827,8 @@ export function buildBoardUpCsv(rows: BoardUpCsvRow[]): string {
         d.accessNotes.trim(),
         twoByFourSummaryLines(d).join('; '),
         d.invoiced ? 'Yes' : '',
+        d.callTime.trim() ? fmtDateTime(d.callTime) : '',
+        d.cancelledAt.trim() ? fmtDateTime(d.cancelledAt) : '',
       ].map(csvCell).join(','),
     );
   }
@@ -830,6 +875,8 @@ export function asBoardUpDetails(raw: unknown): BoardUpDetails {
     cityName: opt(r.cityName, withCustomCities(CITY_NAME_OPTIONS, loadCustomCities(BOARDUP_CUSTOM_CITY_NAMES_KEY)), ''),
     otherCustomerName: str(r.otherCustomerName),
     callerName: str(r.callerName),
+    callPhoto: str(r.callPhoto),
+    callTime: str(r.callTime),
     streetAddress: str(r.streetAddress),
     city: opt(r.city, withCustomCities(CITY_OPTIONS, loadCustomCities(BOARDUP_CUSTOM_CITIES_KEY)), ''),
     state: str(r.state, 'Florida'),
@@ -880,5 +927,6 @@ export function asBoardUpDetails(raw: unknown): BoardUpDetails {
     garageMeasurements: strArr(r.garageMeasurements),
     acMeasurements: strArr(r.acMeasurements),
     invoiced: r.invoiced === true,
+    cancelledAt: str(r.cancelledAt),
   };
 }

@@ -17,11 +17,13 @@ import {
   TWO_BY_FOUR_SIZES,
   URGENCY_OPTIONS,
   asBoardUpDetails,
+  boardUpCancelMinutes,
   boardUpPdfFilename,
   buildBoardUpSmsText,
   buildBoardUpSummary,
   buildCutList,
   crewContactFor,
+  formatBoardUpDateTime,
   syncMeasurementCount,
   estimateBoardUp,
   measuredTotals,
@@ -34,7 +36,7 @@ import {
   type BoardUpDetails,
   type TwoByFourLine,
 } from '../lib/boardup';
-import { boardUpPhotoUrl, removeBoardUpPhoto, uploadBoardUpPhoto } from '../data/attachments';
+import { boardUpPhotoUrl, removeBoardUpPhoto, uploadBoardUpCallPhoto, uploadBoardUpPhoto } from '../data/attachments';
 import { moveToTrash } from '../data/invoices';
 import { listCrewContacts, saveCrewContacts } from '../data/crew';
 import {
@@ -79,6 +81,9 @@ interface Props {
   onChange: (details: BoardUpDetails) => void;
   /** Called with the full details after an add/remove (parent persists them immediately). */
   onPhotosCommitted?: (details: BoardUpDetails) => void;
+  /** Called with the full details after a call-picture change or a cancel/undo
+   * (parent persists them immediately, same as photos). */
+  onDetailsCommitted?: (details: BoardUpDetails) => void;
   /** Called whenever the photo list changes (parent needs URLs for the print preview). */
   onPhotosChange?: (photos: BoardUpPhoto[]) => void;
   /** Full business row — needed to render the share PDF from live form state. */
@@ -99,6 +104,7 @@ const FLOW = [
   'bu-cityname-other',
   'bu-othercustomer',
   'bu-caller',
+  'bu-calltime',
   'bu-street',
   'bu-city',
   'bu-city-other',
@@ -439,7 +445,7 @@ function OpeningCounter({
  * and Email-this-job / Text-this-job actions.
  */
 const BoardUpForm = forwardRef<BoardUpFormHandle, Props>(function BoardUpForm(
-  { initial, workspaceId, businessId, jobNumber, disabled, getDraftId, ensureDraft, onChange, onPhotosCommitted, onPhotosChange, business, invoiceDate, jobCreatedAt, isOwner, onDeleted },
+  { initial, workspaceId, businessId, jobNumber, disabled, getDraftId, ensureDraft, onChange, onPhotosCommitted, onDetailsCommitted, onPhotosChange, business, invoiceDate, jobCreatedAt, isOwner, onDeleted },
   ref,
 ) {
   const [f, setF] = useState<BoardUpDetails>(() => asBoardUpDetails(initial));
@@ -447,6 +453,12 @@ const BoardUpForm = forwardRef<BoardUpFormHandle, Props>(function BoardUpForm(
   const [photos, setPhotos] = useState<PhotoItem[]>([]);
   const [photoBusy, setPhotoBusy] = useState(false);
   const [photoError, setPhotoError] = useState<string | null>(null);
+  /** Dan, Nov 7: picture of the incoming call — separate from job photos. */
+  const [callPhotoUrl, setCallPhotoUrl] = useState<string | null>(null);
+  const [callPhotoBusy, setCallPhotoBusy] = useState(false);
+  const [callPhotoError, setCallPhotoError] = useState<string | null>(null);
+  /** Dan, Nov 7: in-app cancel confirm — never window.confirm. */
+  const [cancelJobConfirm, setCancelJobConfirm] = useState(false);
   const [shareError, setShareError] = useState<string | null>(null);
   const [shareDone, setShareDone] = useState<string | null>(null);
   /** Which file-share action is currently preparing its files. */
@@ -470,6 +482,7 @@ const BoardUpForm = forwardRef<BoardUpFormHandle, Props>(function BoardUpForm(
   const otherCityNameTextRef = useRef('');
   const otherCityTextRef = useRef('');
   const fileRef = useRef<HTMLInputElement | null>(null);
+  const callFileRef = useRef<HTMLInputElement | null>(null);
   const photosRef = useRef<PhotoItem[]>([]);
   photosRef.current = photos;
   /** Latest full details, kept in sync so async photo handlers never use stale fields. */
@@ -719,6 +732,26 @@ const BoardUpForm = forwardRef<BoardUpFormHandle, Props>(function BoardUpForm(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Resolve the view URL for a call picture already stored on the job.
+  // Separate from job photos: it is never added to the photo list.
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const path = asBoardUpDetails(initial).callPhoto;
+      if (!path) return;
+      try {
+        const url = await boardUpPhotoUrl(path);
+        if (!cancelled) setCallPhotoUrl(url);
+      } catch {
+        /* unreadable call picture — leave it out */
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const est = useMemo(
     () => estimateBoardUp(f.windows, f.doors, f.sliders, f.garageDoors, f.acUnits),
     [f.windows, f.doors, f.sliders, f.garageDoors, f.acUnits],
@@ -907,6 +940,87 @@ const BoardUpForm = forwardRef<BoardUpFormHandle, Props>(function BoardUpForm(
     setF(d);
     onChange(d);
     onPhotosCommitted?.(d);
+  };
+
+  /** Dan, Nov 7: upload the picture of the incoming call. Stored in
+   * `callPhoto`, never in `photos` — it is information only and never
+   * enters the job photos or any PDF. */
+  const onCallPhotoFile = async (files: FileList | null) => {
+    const file = files?.[0];
+    if (!file || disabled) return;
+    setCallPhotoError(null);
+    if (!file.type.startsWith('image/')) {
+      setCallPhotoError(`"${file.name}" is not an image — skipped.`);
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      setCallPhotoError(`"${file.name}" is over 10 MB — skipped.`);
+      return;
+    }
+    setCallPhotoBusy(true);
+    try {
+      let id = getDraftId();
+      if (!id) id = await ensureDraft();
+      if (!id) {
+        setCallPhotoError('Could not save the job — the call picture needs a saved job first. Try again.');
+        return;
+      }
+      const path = await uploadBoardUpCallPhoto(workspaceId, businessId, id, file);
+      const url = await boardUpPhotoUrl(path);
+      const d = { ...detailsRef.current, callPhoto: path };
+      applyDetails(d);
+      setCallPhotoUrl(url);
+      onDetailsCommitted?.(detailsRef.current);
+    } catch (e) {
+      setCallPhotoError(e instanceof Error ? e.message : 'Call picture upload failed.');
+    } finally {
+      setCallPhotoBusy(false);
+      if (callFileRef.current) callFileRef.current.value = '';
+    }
+  };
+
+  /** Remove the call picture from storage and clear it from the job. */
+  const removeCallPhoto = async () => {
+    const path = detailsRef.current.callPhoto;
+    if (!path) return;
+    setCallPhotoError(null);
+    try {
+      await removeBoardUpPhoto(path);
+    } catch (e) {
+      setCallPhotoError(e instanceof Error ? e.message : 'Could not remove the call picture from storage.');
+    }
+    const d = { ...detailsRef.current, callPhoto: '' };
+    applyDetails(d);
+    setCallPhotoUrl(null);
+    onDetailsCommitted?.(detailsRef.current);
+  };
+
+  /** Dan, Nov 7: whole minutes from job start (invoice created_at) to cancellation. */
+  const cancelMinutes = boardUpCancelMinutes(jobCreatedAt ?? null, f.cancelledAt);
+
+  /** Cancel job: opens the confirm modal; on a cancelled job it undoes directly. */
+  const cancelJob = () => {
+    if (shareBusy) return;
+    if (f.cancelledAt) {
+      undoCancelJob();
+      return;
+    }
+    setCancelJobConfirm(true);
+  };
+
+  /** Stamp the cancellation with the current date and time, and persist it now. */
+  const confirmCancelJob = () => {
+    setCancelJobConfirm(false);
+    const d = { ...detailsRef.current, cancelledAt: new Date().toISOString() };
+    applyDetails(d);
+    onDetailsCommitted?.(detailsRef.current);
+  };
+
+  /** Clear the cancellation stamp — the job is live again. */
+  const undoCancelJob = () => {
+    const d = { ...detailsRef.current, cancelledAt: '' };
+    applyDetails(d);
+    onDetailsCommitted?.(detailsRef.current);
   };
 
   /** Set (or clear) one photo's taken time — manual correction for photos
@@ -1155,6 +1269,31 @@ const BoardUpForm = forwardRef<BoardUpFormHandle, Props>(function BoardUpForm(
         <div className="bu-head-meta">5 sections · one file</div>
         <div className="bu-note">Email job PDF sends the job details plus photos.</div>
       </div>
+      {f.cancelledAt && (
+        <div
+          style={{
+            marginTop: 12,
+            padding: '10px 12px',
+            borderRadius: 8,
+            background: '#fef2f2',
+            border: '1px solid #fecaca',
+            display: 'flex',
+            gap: 12,
+            alignItems: 'center',
+            flexWrap: 'wrap',
+          }}
+        >
+          <span style={{ fontSize: 14, fontWeight: 700, color: '#991b1b' }}>
+            Cancelled {formatBoardUpDateTime(f.cancelledAt)}
+            {cancelMinutes !== null ? ` · ${cancelMinutes} min after job start` : ''}
+          </span>
+          {!disabled && (
+            <Button variant="secondary" size="sm" onClick={undoCancelJob}>
+              Undo cancel
+            </Button>
+          )}
+        </div>
+      )}
       <section className="bu-section">
         <div className="bu-section-head">
           <div>
@@ -1248,6 +1387,90 @@ const BoardUpForm = forwardRef<BoardUpFormHandle, Props>(function BoardUpForm(
           onChange={(e) => set('callerName', e.target.value)}
           placeholder="Who called the job in"
         />
+      </Field>
+
+      {/* Dan, Nov 7: the call time typed in by hand, next to the picture of
+          the incoming call — so the real call time is recorded even when the
+          picture is added later. */}
+      <Field label="Call time" htmlFor="bu-calltime">
+        <TextField
+          id="bu-calltime"
+          style={{ maxWidth: 230 }}
+          type="datetime-local"
+          enterKeyHint="next"
+          value={f.callTime}
+          disabled={disabled}
+          onChange={(e) => set('callTime', e.target.value)}
+        />
+      </Field>
+
+      <Field label="Call picture" htmlFor="bu-callphoto">
+        <div style={{ display: 'flex', gap: 12, alignItems: 'flex-start', flexWrap: 'wrap' }}>
+          {callPhotoUrl ? (
+            <div style={{ position: 'relative', width: 96, height: 96 }}>
+              <img
+                src={callPhotoUrl}
+                alt="Incoming call"
+                style={{ width: 96, height: 96, objectFit: 'cover', borderRadius: 8, border: '1px solid #ddd' }}
+              />
+              {!disabled && (
+                <button
+                  type="button"
+                  aria-label="Remove call picture"
+                  onClick={() => void removeCallPhoto()}
+                  style={{
+                    position: 'absolute',
+                    top: -8,
+                    right: -8,
+                    width: 26,
+                    height: 26,
+                    borderRadius: '50%',
+                    border: '1px solid #ccc',
+                    background: '#fff',
+                    fontSize: 15,
+                    lineHeight: 1,
+                    cursor: 'pointer',
+                  }}
+                >
+                  ×
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="hint" style={{ margin: 0 }}>
+              No call picture added.
+            </div>
+          )}
+          {!disabled && (
+            <>
+              <input
+                ref={callFileRef}
+                id="bu-callphoto-input"
+                type="file"
+                accept="image/*"
+                style={{ display: 'none' }}
+                onChange={(e) => void onCallPhotoFile(e.target.files)}
+              />
+              <Button
+                id="bu-callphoto"
+                variant="secondary"
+                disabled={callPhotoBusy}
+                onClick={() => callFileRef.current?.click()}
+              >
+                {callPhotoBusy ? 'Uploading…' : callPhotoUrl ? 'Replace call picture' : 'Add call picture'}
+              </Button>
+            </>
+          )}
+        </div>
+        <div className="hint" style={{ marginTop: 4 }}>
+          Picture of the incoming call, saved with the job for information only — not part of the job
+          photos and never in the PDFs.
+        </div>
+        {callPhotoError && (
+          <div style={{ marginTop: 8 }}>
+            <Alert kind="error">{callPhotoError}</Alert>
+          </div>
+        )}
       </Field>
 
       <Field label="Street address *" htmlFor="bu-street" error={fieldError('streetAddress')}>
@@ -1950,6 +2173,9 @@ const BoardUpForm = forwardRef<BoardUpFormHandle, Props>(function BoardUpForm(
         <Button id="bu-emailpdf" variant="secondary" onClick={emailPdf} disabled={shareBusy !== null}>
           {shareBusy === 'emailpdf' ? 'Sending…' : 'Email job PDF'}
         </Button>
+        <Button id="bu-canceljob" variant="secondary" onClick={cancelJob} disabled={disabled || shareBusy !== null}>
+          {f.cancelledAt ? 'Undo cancel' : 'Cancel job'}
+        </Button>
         {isOwner && (
           <Button id="bu-deletejob" variant="danger" onClick={deleteJob} disabled={shareBusy !== null}>
             {shareBusy === 'delete' ? 'Deleting…' : 'Delete job'}
@@ -1970,6 +2196,22 @@ const BoardUpForm = forwardRef<BoardUpFormHandle, Props>(function BoardUpForm(
             </Button>
             <Button variant="danger" onClick={confirmDeleteJob}>
               Move to Trash
+            </Button>
+          </div>
+        </Modal>
+      )}
+      {cancelJobConfirm && (
+        <Modal title="Cancel this job?" onClose={() => setCancelJobConfirm(false)}>
+          <p>
+            This job will be marked cancelled with the current date and time, and the minutes from
+            job start will be recorded. The job stays on the board — you can undo the cancellation.
+          </p>
+          <div className="btn-row">
+            <Button variant="secondary" onClick={() => setCancelJobConfirm(false)}>
+              Keep job
+            </Button>
+            <Button variant="danger" onClick={confirmCancelJob}>
+              Cancel job
             </Button>
           </div>
         </Modal>

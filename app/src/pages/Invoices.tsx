@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useBusiness } from '../business/BusinessContext';
 import type { Customer, Invoice } from '../db/types';
-import { listInvoices, listTrashedInvoices, setBoardUpInvoiced, setInvoiceCompleted } from '../data/drafts';
+import { listInvoices, listTrashedInvoices, setBoardUpCancelled, setBoardUpInvoiced, setInvoiceCompleted } from '../data/drafts';
 import { listCustomers } from '../data/customers';
 import { listBusinessMembers } from '../data/team';
 import { deleteInvoiceDeep, isOverdue, moveToTrash, restoreFromTrash } from '../data/invoices';
@@ -13,8 +13,10 @@ import type { InvoiceEmail } from '../db/types';
 import { Alert, BackButton, Button, EmptyState, Modal, SetupRequired, TextField } from '../components/ui';
 import {
   asBoardUpDetails,
+  boardUpCancelMinutes,
   buildBoardUpCsv,
   estimateBoardUp,
+  formatBoardUpDateTime,
 } from '../lib/boardup';
 
 export default function Invoices() {
@@ -212,6 +214,19 @@ export default function Invoices() {
     try {
       const details = asBoardUpDetails(d.boardup_details);
       await setBoardUpInvoiced(d.id, { ...details, invoiced: !details.invoiced });
+      await load();
+    } catch (e) {
+      alert(e instanceof Error ? e.message : 'Update failed.');
+    }
+  };
+
+  /** Dan, Nov 7: "Cancel job" stamps the cancellation time, saved with the job;
+   * tapping again clears it (undo). Minutes from job start are computed at display. */
+  const toggleCancelled = async (d: Invoice) => {
+    try {
+      const details = asBoardUpDetails(d.boardup_details);
+      const cancelledAt = details.cancelledAt ? '' : new Date().toISOString();
+      await setBoardUpCancelled(d.id, { ...details, cancelledAt });
       await load();
     } catch (e) {
       alert(e instanceof Error ? e.message : 'Update failed.');
@@ -507,6 +522,22 @@ export default function Invoices() {
                         <span className="badge badge-issued">✓ Invoiced</span>
                       </div>
                     )}
+                    {d.template === 'boardup' &&
+                      asBoardUpDetails(d.boardup_details).cancelledAt && (
+                        <div style={{ marginTop: 4 }}>
+                          <span className="badge badge-void">CANCELLED</span>
+                          <div style={{ marginTop: 2, fontSize: 13, color: 'var(--muted)' }}>
+                            {formatBoardUpDateTime(asBoardUpDetails(d.boardup_details).cancelledAt)}
+                            {(() => {
+                              const mins = boardUpCancelMinutes(
+                                d.created_at,
+                                asBoardUpDetails(d.boardup_details).cancelledAt,
+                              );
+                              return mins !== null ? ` · ${mins} min from start` : '';
+                            })()}
+                          </div>
+                        </div>
+                      )}
                     {d.deleted_at && (
                       <div style={{ marginTop: 4, fontSize: 13, color: 'var(--muted)' }}>
                         Deleted {new Date(d.deleted_at).toLocaleDateString()}
@@ -529,6 +560,11 @@ export default function Invoices() {
                     {filter !== 'trash' && d.template === 'boardup' && (
                       <Button variant="ghost" size="sm" onClick={() => toggleInvoiced(d)}>
                         {asBoardUpDetails(d.boardup_details).invoiced ? '✓ Invoiced' : 'Mark invoiced'}
+                      </Button>
+                    )}{' '}
+                    {filter !== 'trash' && d.template === 'boardup' && (
+                      <Button variant="ghost" size="sm" onClick={() => toggleCancelled(d)}>
+                        {asBoardUpDetails(d.boardup_details).cancelledAt ? 'Undo cancel' : 'Cancel job'}
                       </Button>
                     )}{' '}
                     {isOwner && filter === 'trash' && (
