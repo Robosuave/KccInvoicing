@@ -5,6 +5,7 @@ import {
   asBoardUpDetails,
   boardUpPhotoCaption,
   chunkArray,
+  effectiveOpeningCounts,
   estimateBoardUp,
   lockSummaryLines,
   measurementSummaryLines,
@@ -45,7 +46,9 @@ export default function BoardUpPreviewBody({
   logoUrl: string | null;
 }) {
   const d = asBoardUpDetails(details);
-  const est = estimateBoardUp(d.windows, d.doors, d.sliders, d.garageDoors, d.acUnits);
+  // Dan, Dec 13: counts multiply each measurement row's "How many?" quantity.
+  const counts = effectiveOpeningCounts(d);
+  const est = estimateBoardUp(counts.windows, counts.doors, counts.sliders, counts.garageDoors, counts.acUnits);
   /** Property address captioned under every photo, matching the source app. */
   const caption = boardUpPhotoCaption(d);
   return (
@@ -109,19 +112,19 @@ export default function BoardUpPreviewBody({
       </div>
       <div style={{ display: 'flex', gap: 24, flexWrap: 'wrap', fontSize: 14, marginBottom: 6 }}>
         <span>
-          Windows: <strong>{d.windows}</strong>
+          Windows: <strong>{counts.windows}</strong>
         </span>
         <span>
-          Doors: <strong>{d.doors}</strong>
+          Doors: <strong>{counts.doors}</strong>
         </span>
         <span>
-          Sliders / patios: <strong>{d.sliders}</strong>
+          Sliders / patios: <strong>{counts.sliders}</strong>
         </span>
         <span>
-          Garage doors: <strong>{d.garageDoors}</strong>
+          Garage doors: <strong>{counts.garageDoors}</strong>
         </span>
         <span>
-          AC units: <strong>{d.acUnits}</strong>
+          AC units: <strong>{counts.acUnits}</strong>
         </span>
       </div>
       <div

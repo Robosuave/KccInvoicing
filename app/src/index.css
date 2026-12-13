@@ -443,3 +443,91 @@ textarea.input { min-height: 96px; resize: vertical; }
 .bu-dark .bu-sticky-head { flex-basis: 100%; }
 .bu-dark .bu-sticky-head div { font-weight: 700; color: #fff; }
 .bu-dark .bu-sticky-head p { margin: 0 0 4px; font-size: 13px; color: #9aa1ab; }
+
+/* Dan, Dec 13: How many? quantities, breakdown, cut checkmarks, Waze, response time. */
+.bu-dark .bu-qty-field select.input { min-width: 76px; }
+.bu-dark .bu-dim { font-size: 19px; font-weight: 800; color: #fff; white-space: nowrap; }
+.bu-dark .bu-breakdown { margin-top: 10px; border-top: 1px solid #3a3f48; padding-top: 8px; }
+.bu-dark .bu-breakdown-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 12px; padding: 4px 0; font-size: 14px; color: #c9ced6; }
+.bu-dark .bu-breakdown-total { border-top: 1px solid #3a3f48; margin-top: 6px; padding-top: 8px; font-weight: 700; color: #fff; }
+.bu-dark .bu-cut-sheet { margin-top: 10px; }
+.bu-dark .bu-cut-sheet-head { font-weight: 700; color: #fff; font-size: 14px; margin-bottom: 4px; }
+.bu-dark .bu-cut-row { display: flex; align-items: center; gap: 12px; min-height: 48px; font-size: 14px; color: #c9ced6; }
+.bu-dark .bu-cut-check {
+  flex: 0 0 auto; width: 44px; height: 44px; border-radius: 10px;
+  border: 2px solid #4a505c; background: #24272e; color: #fff;
+  font-size: 24px; font-weight: 800; line-height: 1; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center; padding: 0;
+}
+.bu-dark .bu-cut-check.is-partial { background: linear-gradient(90deg, #e8a33d 0 50%, #24272e 50% 100%); border-color: #e8a33d; }
+.bu-dark .bu-cut-check.is-full { background: #16a34a; border-color: #16a34a; }
+.bu-dark .bu-cut-check:disabled { opacity: 0.55; cursor: not-allowed; }
+.bu-dark .bu-waze-link {
+  display: inline-flex; align-items: center; min-height: 44px; margin-top: 4px;
+  padding: 6px 14px; border: 1px solid #3a3f48; border-radius: 10px;
+  background: #24272e; color: #7dd3fc; font-weight: 700; font-size: 15px; text-decoration: none;
+}
+.bu-dark .bu-waze-link:hover { background: #2e323a; }
+.bu-dark .bu-response-time { margin-top: 6px; font-size: 15px; font-weight: 700; color: #e8a33d; }
+
+/* Dan, Dec 13: deleted photos, cancellation screenshot/banner, OCR status. */
+.bu-dark .bu-photo-notice { margin-top: 10px; font-size: 15px; font-weight: 700; color: #e8a33d; }
+.bu-dark .bu-deleted-photos { margin-top: 18px; border-top: 1px solid #2a2e36; padding-top: 14px; }
+.bu-dark .bu-deleted-photos h3 { margin: 0 0 4px; color: #fff; font-size: 16px; }
+.bu-dark .bu-deleted-note { margin: 0 0 12px; font-size: 13px; color: #9aa1ab; }
+.bu-dark .bu-deleted-grid { display: flex; flex-wrap: wrap; gap: 12px; }
+.bu-dark .bu-deleted-card {
+  background: #24272e; border: 1px solid #3a3f48; border-radius: 10px;
+  padding: 10px; width: 220px; max-width: 100%;
+}
+.bu-dark .bu-deleted-card img {
+  width: 96px; height: 96px; object-fit: cover; border-radius: 8px;
+  border: 1px solid #3a3f48; opacity: 0.75;
+}
+.bu-dark .bu-deleted-thumb-empty {
+  width: 96px; height: 96px; border-radius: 8px; border: 1px dashed #3a3f48;
+  display: flex; align-items: center; justify-content: center; color: #9aa1ab; font-size: 13px;
+}
+.bu-dark .bu-deleted-removed { margin-top: 8px; font-size: 13px; color: #c9ced6; }
+.bu-dark .bu-deleted-actions { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+.bu-dark .bu-deleted-actions .btn { min-height: 44px; width: 100%; white-space: normal; }
+.bu-dark .bu-cancelled-banner {
+  margin-top: 12px; padding: 12px 14px; border-radius: 10px;
+  background: #2a1416; border: 1px solid #7f1d1d; color: #fecaca;
+}
+.bu-dark .bu-cancelled-input {
+  min-height: 44px; padding: 8px 10px; font-size: 16px; font-family: inherit;
+  border: 1px solid #7f1d1d; border-radius: 8px; background: #1a1d23; color: #f2f4f7;
+  color-scheme: dark;
+}
+.bu-dark .bu-cancellation-screenshot { margin-top: 14px; }
+.bu-dark .bu-cancellation-screenshot .btn { min-height: 44px; }
+.bu-dark .bu-ocr-status { margin-top: 8px; font-size: 15px; font-weight: 700; color: #e8a33d; }
+
+/* Dan, Dec 13: board-up History (Invoices page, board-up rows only).
+   Light-theme table counterparts of the .bu-dark form styles. */
+.bu-history-status-select { flex: 0 1 190px; min-width: 160px; }
+.bu-history-status-select .input { min-height: 46px; }
+.bu-history-top { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+.bu-history-date { font-size: 13px; font-weight: 600; color: var(--muted); }
+.bu-history-today { background: var(--primary-soft); color: var(--primary-dark); border: 1px solid #c9d8f8; }
+.bu-history-invoiced { margin-left: auto; }
+.bu-history-waze {
+  display: inline-flex; align-items: center; min-height: 44px;
+  font-weight: 600; color: var(--primary);
+}
+.bu-history-info { font-size: 13px; color: var(--muted); white-space: nowrap; }
+.bu-history-call { margin-top: 2px; font-size: 13px; }
+.bu-history-call summary {
+  cursor: pointer; min-height: 44px; padding: 11px 0;
+  font-weight: 600; color: var(--primary);
+}
+.bu-history-call-body { padding: 2px 0 8px; color: var(--muted); }
+.bu-history-call-thumb {
+  display: block; width: 96px; height: 96px; object-fit: cover;
+  border-radius: 8px; border: 1px solid var(--border); margin-top: 8px;
+}
+.bu-history-ocr-btn { min-height: 44px; margin-top: 8px; white-space: normal; }
+.bu-history-ocr-status { margin-top: 6px; font-weight: 600; color: var(--warning); }
+.bu-history-cancelled-label { display: block; margin-top: 8px; font-size: 13px; font-weight: 600; }
+.bu-history-cancelled-input { margin-top: 4px; min-height: 44px; width: auto; max-width: 100%; }

@@ -78,6 +78,18 @@ const pctToRate = (pct: string): string => {
 };
 const rateToPct = (rate: string): string => String(Number(rate) * 100);
 
+/**
+ * Today in LOCAL time as YYYY-MM-DD. The invoice-date default below uses
+ * UTC (toISOString), which late in the evening ET is already tomorrow —
+ * board-up job dates use this instead (Dan, Dec 13). Invoicing keeps its
+ * existing default.
+ */
+function todayLocalDate(): string {
+  const t = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${t.getFullYear()}-${pad(t.getMonth() + 1)}-${pad(t.getDate())}`;
+}
+
 function money(n: number): string {
   return `$${centsToDollars(n)}`;
 }
@@ -126,7 +138,17 @@ export default function InvoiceEditor() {
   };
   const [invoiceStatus, setInvoiceStatus] = useState<InvoiceStatus>('draft');
   const isIssued = invoiceStatus !== 'draft';
-  const [expectedUpdatedAt, setExpectedUpdatedAt] = useState<string>(new Date(0).toISOString());
+  /** Mirrors isIssued for queued save tasks, which may run before a render
+   * flushes the status state (Phase E save guard). */
+  const issuedRef = useRef(false);
+  const [, setExpectedUpdatedAt] = useState<string>(new Date(0).toISOString());
+  /** The two-tab guard token, mirrored in a ref: queued saves must read the
+   * value the previous save just wrote, not a stale render closure. */
+  const expectedUpdatedAtRef = useRef<string>(new Date(0).toISOString());
+  const syncExpectedUpdatedAt = useCallback((v: string) => {
+    expectedUpdatedAtRef.current = v;
+    setExpectedUpdatedAt(v);
+  }, []);
   const [loading, setLoading] = useState(!isNew);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -135,6 +157,11 @@ export default function InvoiceEditor() {
 
   const [customerId, setCustomerId] = useState('');
   const [invoiceDate, setInvoiceDate] = useState(() => new Date().toISOString().slice(0, 10));
+  /** Mirrors invoiceDate, updated synchronously by the board-up job-date
+   * paths (manual edit, screenshot read) so a save queued in the same tick
+   * persists the new date instead of the pre-render one. */
+  const invoiceDateRef = useRef(invoiceDate);
+  invoiceDateRef.current = invoiceDate;
   // Quick-add company (commission invoices): create a customer without leaving the editor.
   const [quickAddOpen, setQuickAddOpen] = useState(false);
   const [quickCompany, setQuickCompany] = useState('');
@@ -203,9 +230,21 @@ export default function InvoiceEditor() {
     };
   }, [activeBusiness?.id, activeBusiness?.logo_path]);
   const dirtyRef = useRef(false);
+  /** Bumped on every edit; a save only clears dirty when no edit landed
+   * while it was running (Phase E — otherwise the newer edit looks saved). */
+  const dirtyGenRef = useRef(0);
+  /** Latest save inputs, refreshed every render so a queued save persists
+   * the newest state, not the state when it was queued. */
+  const latestSaveStateRef = useRef<{
+    toDraftInput: (() => DraftInput) | null;
+    validate: (() => { errors: string[]; invalid: string[] }) | null;
+    template: InvoiceTemplate;
+    boardUp: BoardUpDetails | null;
+  }>({ toDraftInput: null, validate: null, template: 'standard', boardUp: null });
   const stateRef = useRef({});
 
   const markDirty = useCallback(() => {
+    dirtyGenRef.current += 1;
     dirtyRef.current = true;
     setDirty(true);
     setEditorDirty(true);
@@ -250,9 +289,27 @@ export default function InvoiceEditor() {
         syncDraftId(invoice.id);
         setLoadedInvoice(invoice);
         setInvoiceStatus(invoice.status);
-        setExpectedUpdatedAt(invoice.updated_at);
+        issuedRef.current = invoice.status !== 'draft';
+        syncExpectedUpdatedAt(invoice.updated_at);
         setCustomerId(invoice.customer_id ?? '');
-        setInvoiceDate(invoice.invoice_date);
+        // Dan, Dec 13: a board-up draft whose job date was never set by
+        // hand or read from a screenshot refreshes to today (local) on
+        // open instead of saving days stale. Typed/screenshot dates and
+        // issued/void jobs are never touched. The refreshed date persists
+        // on the next save (save-time refresh covers that too); opening
+        // alone does not mark the job dirty.
+        if (
+          invoice.template === 'boardup' &&
+          invoice.status === 'draft' &&
+          !asBoardUpDetails(invoice.boardup_details).jobDateTouched
+        ) {
+          const today = todayLocalDate();
+          invoiceDateRef.current = today;
+          setInvoiceDate(today);
+        } else {
+          invoiceDateRef.current = invoice.invoice_date;
+          setInvoiceDate(invoice.invoice_date);
+        }
         setInvoiceNumber(invoice.invoice_number ?? null);
         setLines(
           dbLines.map((l) => ({
@@ -300,6 +357,14 @@ export default function InvoiceEditor() {
     // A business switch is a new context: re-apply that business's default template.
     const dt = activeBusiness.default_template;
     setTemplate(dt === 'commission' || dt === 'boardup' ? dt : 'standard');
+    // Dan, Dec 13: a new board-up job starts on today LOCAL (the UTC
+    // default is already tomorrow late in the evening ET), unless a date
+    // was already typed/read for this job.
+    if (dt === 'boardup' && !boardUp?.jobDateTouched) {
+      const today = todayLocalDate();
+      invoiceDateRef.current = today;
+      setInvoiceDate(today);
+    }
     setNotes((v) => v || activeBusiness.invoice_notes || '');
     setTerms((v) => v || activeBusiness.payment_terms || '');
     setInvoiceTaxPct((v) => v || (Number(activeBusiness.default_tax_rate) > 0 ? rateToPct(activeBusiness.default_tax_rate) : ''));
@@ -307,6 +372,34 @@ export default function InvoiceEditor() {
     if (pre) setCustomerId(pre);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isNew, activeBusiness?.id]);
+
+  /* Dan, Dec 13: an untouched board-up job date tracks today (local) —
+     covers a restored local draft, a job left open past midnight, and the
+     UTC default on a new job. A typed or screenshot-read date sets
+     jobDateTouched and is never moved; issued/void jobs are left alone.
+     Display-only here: the refreshed date persists on the next save. */
+  useEffect(() => {
+    if (template !== 'boardup' || isIssued || !boardUp || boardUp.jobDateTouched) return;
+    const today = todayLocalDate();
+    if (invoiceDate !== today) {
+      invoiceDateRef.current = today;
+      setInvoiceDate(today);
+    }
+  }, [template, isIssued, boardUp, invoiceDate]);
+
+  /* Dan, Dec 13 (Phase E): the call-screenshot read sets the job date.
+     Ref-based so the form's one-time local-draft restore can call the
+     first-render closure safely. */
+  const onJobDateFromScreenshot = useCallback(
+    (date: string) => {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return;
+      invoiceDateRef.current = date;
+      setInvoiceDate(date);
+      markDirty();
+      boardUpRef.current?.markJobDateTouched();
+    },
+    [markDirty],
+  );
 
   /* auto-fill the commission $ box from % x sale price, until the user types a $ */
   useEffect(() => {
@@ -530,111 +623,219 @@ export default function InvoiceEditor() {
     return { commissionCents, processingFeeCents: feeCents, otherChargeCents: otherCents, totalCents, badFields };
   }, [template, salePrice, commissionPct, commissionAmt, processingFee, otherCharge]);
 
+  latestSaveStateRef.current = { toDraftInput, validate, template, boardUp };
+
   /* ---------- save ---------- */
 
   const emailConfigured = Boolean((activeBusiness?.email_from || '').trim());
   const [emailSignal, setEmailSignal] = useState(0);
-  const ts = useTimesheet(draftId, undefined, setExpectedUpdatedAt);
+  const ts = useTimesheet(draftId, undefined, syncExpectedUpdatedAt);
+
+  /*
+   * Dan, Dec 13 (Phase E) saving guard: no draft save can start or land
+   * while another save is running, so a slow save cannot resurrect a dead
+   * draft, bring back a stale date, or re-upload photos already saved.
+   * Every save path — autosave, manual save, ensureDraftForPhotos,
+   * saveBoardUpDetailsNow, and finalize's markIssued — runs through one
+   * serialized chain. A queued save reads the LATEST state when it runs
+   * (latestSaveStateRef / draftIdRef / expectedUpdatedAtRef), so the
+   * newest details are never dropped; superseded autosaves and superseded
+   * details-commits coalesce away, manual saves always run. After each
+   * save, expectedUpdatedAtRef is updated before the next queued save
+   * starts, keeping the two-tab guard working.
+   */
+  const saveChainRef = useRef<Promise<void>>(Promise.resolve());
+  const saveSeqRef = useRef(0);
+  const latestDoSaveSeqRef = useRef(0);
+  const detailsSeqRef = useRef(0);
+  const latestDetailsSeqRef = useRef(0);
+  const enqueueSave = useCallback(<T,>(task: () => Promise<T>): Promise<T> => {
+    const run = saveChainRef.current.then(task);
+    // The chain itself never rejects, so one failed save can't wedge the rest.
+    saveChainRef.current = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }, []);
+
+  /**
+   * Dan, Dec 13: board-up job-date rules applied to every save input.
+   * An untouched date refreshes to today (local) instead of saving days
+   * stale; a typed/screenshot date (jobDateTouched) is persisted exactly
+   * as shown — read from invoiceDateRef, which the screenshot/manual
+   * paths update synchronously, ahead of the state flush.
+   */
+  const applyBoardUpDateRules = (input: DraftInput, detailsTouched?: boolean) => {
+    if (latestSaveStateRef.current.template !== 'boardup' || issuedRef.current) return;
+    const touched =
+      detailsTouched ?? latestSaveStateRef.current.boardUp?.jobDateTouched ?? false;
+    if (!touched) {
+      const today = todayLocalDate();
+      if (invoiceDateRef.current !== today) {
+        invoiceDateRef.current = today;
+        setInvoiceDate(today);
+      }
+    }
+    input.invoice_date = invoiceDateRef.current;
+  };
+
+  /** Bookkeeping shared by every draft creation, inside the save chain. */
+  const noteCreatedDraft = (created: Invoice, businessId: string) => {
+    syncDraftId(created.id);
+    syncExpectedUpdatedAt(created.updated_at);
+    setInvoiceNumber(created.invoice_number ?? null);
+    // Swap the URL without a router navigation: navigating from /invoices/new
+    // to /invoices/:id would unmount and remount the editor (separate routes),
+    // losing focus and jumping the page to the top mid-typing.
+    window.history.replaceState(null, '', `/invoices/${created.id}`);
+    // The server draft exists now — the local backstop must not resurrect
+    // on the next new job. Cleared here, at creation; the form's backstop
+    // write also refuses (and clears) once a draft id exists, so a write
+    // queued before creation cannot land after this clear.
+    if (latestSaveStateRef.current.template === 'boardup') {
+      try {
+        localStorage.removeItem(`aquick-unsaved-draft-${businessId}-new`);
+      } catch {
+        /* ignore */
+      }
+    }
+  };
 
   /* Saves the draft without running validation — used when adding job photos so
-     Robert can snap pictures on site before the required fields are filled. */
-  const ensureDraftForPhotos = useCallback(async (): Promise<string | null> => {
-    if (isIssued) return null;
-    if (draftId) return draftId;
+     Robert can snap pictures on site before the required fields are filled.
+     Runs inside the save chain; concurrent callers queue and then see the
+     draft the first one created instead of creating a second. */
+  const ensureDraftLocked = async (): Promise<string | null> => {
+    if (issuedRef.current) return null;
+    if (draftIdRef.current) return draftIdRef.current;
     try {
-      const input = toDraftInput();
+      const input = latestSaveStateRef.current.toDraftInput!();
       input.lines = [];
+      applyBoardUpDateRules(input);
       const created = await createDraft(input);
-      syncDraftId(created.id);
-      setExpectedUpdatedAt(created.updated_at);
-      setInvoiceNumber(created.invoice_number ?? null);
-      window.history.replaceState(null, '', `/invoices/${created.id}`);
+      noteCreatedDraft(created, input.business_id);
       return created.id;
     } catch {
       return null;
     }
-  }, [isIssued, draftId, toDraftInput]);
+  };
+
+  const ensureDraftForPhotos = (): Promise<string | null> => {
+    if (issuedRef.current) return Promise.resolve(null);
+    if (draftIdRef.current) return Promise.resolve(draftIdRef.current);
+    return enqueueSave(ensureDraftLocked);
+  };
 
   /* Persists board-up details (incl. photo paths) without running validation, so
      photos are never orphaned if the required fields aren't filled yet. */
-  const saveBoardUpDetailsNow = useCallback(
-    async (details: BoardUpDetails) => {
-      if (isIssued) return;
-      const id = await ensureDraftForPhotos();
-      if (!id) return;
-      try {
-        const input = toDraftInput();
-        input.lines = [];
-        const updated = await saveDraft(id, { ...input, boardup_details: details }, expectedUpdatedAt);
-        setExpectedUpdatedAt(updated.updated_at);
-      } catch {
-        /* non-critical — autosave persists the paths once validation passes */
-      }
-    },
-    [isIssued, ensureDraftForPhotos, toDraftInput, expectedUpdatedAt],
-  );
+  const saveBoardUpDetailsLocked = async (details: BoardUpDetails) => {
+    if (issuedRef.current) return;
+    const id = await ensureDraftLocked();
+    if (!id) return;
+    try {
+      const input = latestSaveStateRef.current.toDraftInput!();
+      input.lines = [];
+      applyBoardUpDateRules(input, details.jobDateTouched);
+      const updated = await saveDraft(
+        id,
+        { ...input, boardup_details: details },
+        expectedUpdatedAtRef.current,
+      );
+      syncExpectedUpdatedAt(updated.updated_at);
+    } catch {
+      /* non-critical — autosave persists the paths once validation passes */
+    }
+  };
 
-  const doSave = useCallback(
-    async (manual: boolean): Promise<string | null> => {
-      if (isIssued) return null; // finalized invoices are read-only
-      const { errors: errs, invalid } = validate();
-      if (errs.length > 0) {
-        if (manual) {
-          setErrors(errs);
-          setInvalidFields(new Set(invalid));
-          // The user is often scrolled down at the preview — bring the errors into view.
-          requestAnimationFrame(() => {
-            document.getElementById('invoice-errors')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          });
-        }
-        return null;
+  const saveBoardUpDetailsNow = (details: BoardUpDetails): Promise<void> => {
+    if (issuedRef.current) return Promise.resolve();
+    const seq = ++detailsSeqRef.current;
+    latestDetailsSeqRef.current = seq;
+    return enqueueSave(async () => {
+      // Coalesce: a newer details commit queued behind this one carries
+      // the full latest details, so this older snapshot need not land.
+      if (seq < latestDetailsSeqRef.current) return;
+      await saveBoardUpDetailsLocked(details);
+    });
+  };
+
+  const doSaveLocked = async (manual: boolean): Promise<string | null> => {
+    if (issuedRef.current) return null; // finalized invoices are read-only
+    const { errors: errs, invalid } = latestSaveStateRef.current.validate!();
+    if (errs.length > 0) {
+      if (manual) {
+        setErrors(errs);
+        setInvalidFields(new Set(invalid));
+        // The user is often scrolled down at the preview — bring the errors into view.
+        requestAnimationFrame(() => {
+          document.getElementById('invoice-errors')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        });
       }
-      setErrors([]);
-      setInvalidFields(new Set());
-      setSaveStatus('saving');
-      setSaveMessage(undefined);
-      try {
-        const input = toDraftInput();
-        // strip fully-empty rows
-        input.lines = input.lines.filter((l) => l.description.trim() || l.unit_price_cents > 0);
-        let savedId: string;
-        if (draftId) {
-          const updated = await saveDraft(draftId, input, expectedUpdatedAt);
-          setExpectedUpdatedAt(updated.updated_at);
-          setInvoiceNumber(updated.invoice_number ?? null);
-          savedId = draftId;
-        } else {
-          const created = await createDraft(input);
-          syncDraftId(created.id);
-          setExpectedUpdatedAt(created.updated_at);
-          setInvoiceNumber(created.invoice_number ?? null);
-          // Swap the URL without a router navigation: navigating from /invoices/new
-          // to /invoices/:id would unmount and remount the editor (separate routes),
-          // losing focus and jumping the page to the top mid-typing.
-          window.history.replaceState(null, '', `/invoices/${created.id}`);
-          savedId = created.id;
-        }
+      return null;
+    }
+    setErrors([]);
+    setInvalidFields(new Set());
+    setSaveStatus('saving');
+    setSaveMessage(undefined);
+    // Edits landing while this save runs must stay dirty (and autosave
+    // again) instead of being marked saved by this older snapshot.
+    const genAtStart = dirtyGenRef.current;
+    try {
+      const input = latestSaveStateRef.current.toDraftInput!();
+      applyBoardUpDateRules(input);
+      // strip fully-empty rows
+      input.lines = input.lines.filter((l) => l.description.trim() || l.unit_price_cents > 0);
+      let savedId: string;
+      if (draftIdRef.current) {
+        const updated = await saveDraft(draftIdRef.current, input, expectedUpdatedAtRef.current);
+        syncExpectedUpdatedAt(updated.updated_at);
+        setInvoiceNumber(updated.invoice_number ?? null);
+        savedId = draftIdRef.current;
+      } else {
+        const created = await createDraft(input);
+        noteCreatedDraft(created, input.business_id);
+        savedId = created.id;
+      }
+      if (dirtyGenRef.current === genAtStart) {
         dirtyRef.current = false;
         setDirty(false);
         setEditorDirty(false);
-        setSaveStatus('saved');
-        return savedId;
-      } catch (e) {
-        setSaveStatus('failed');
-        setSaveMessage(formatSaveError(e));
-        if (manual) setErrors([formatSaveError(e)]);
-        return null;
       }
-    },
-    [validate, toDraftInput, draftId, expectedUpdatedAt, setEditorDirty, isIssued],
-  );
+      setSaveStatus('saved');
+      return savedId;
+    } catch (e) {
+      setSaveStatus('failed');
+      setSaveMessage(formatSaveError(e));
+      if (manual) setErrors([formatSaveError(e)]);
+      return null;
+    }
+  };
+
+  const doSave = (manual: boolean): Promise<string | null> => {
+    if (issuedRef.current) return Promise.resolve(null);
+    const seq = ++saveSeqRef.current;
+    latestDoSaveSeqRef.current = seq;
+    return enqueueSave(async () => {
+      // Coalesce: a superseded autosave need not land — the newer save
+      // queued behind it reads the latest state when it runs. Manual
+      // saves (finalize, business-switch guard) always run.
+      if (!manual && seq < latestDoSaveSeqRef.current) return null;
+      return doSaveLocked(manual);
+    });
+  };
 
   /** Save + finalize (draft -> issued). Returns the invoice id, or null on failure. */
-  const finalizeInvoice = useCallback(async (): Promise<string | null> => {
+  const finalizeInvoice = async (): Promise<string | null> => {
     const printId = await doSave(true);
     if (!printId) return null;
     try {
-      await markIssued(printId);
+      // Through the save chain too: details queued before finalize land
+      // first; anything queued after sees issuedRef and stands down.
+      await enqueueSave(async () => {
+        await markIssued(printId);
+        issuedRef.current = true;
+      });
     } catch (e) {
       setErrors([e instanceof Error ? e.message : 'Could not finalize the invoice.']);
       return null;
@@ -660,7 +861,7 @@ export default function InvoiceEditor() {
       }
     }
     return printId;
-  }, [doSave, workspace, activeBusiness]);
+  };
 
   /** Print / Save PDF. Finalizes the invoice (draft -> issued) on first print. */
   const doPrint = useCallback(async () => {
@@ -715,6 +916,7 @@ export default function InvoiceEditor() {
     try {
       const { invoice } = await getDraft(draftId);
       setInvoiceStatus(invoice.status);
+      issuedRef.current = invoice.status !== 'draft';
       setLoadedInvoice(invoice);
     } catch {
       /* panels already surfaced the error */
@@ -1084,7 +1286,19 @@ export default function InvoiceEditor() {
               <div className="card">
                 <div className="money-row">
                   <Field label="Job date *" htmlFor="inv-date" error={fieldError('invoiceDate')} className="money">
-                    <TextField id="inv-date" type="date" value={invoiceDate} onChange={touch((e) => setInvoiceDate(e.target.value))} />
+                    <TextField
+                      id="inv-date"
+                      type="date"
+                      value={invoiceDate}
+                      onChange={(e) => {
+                        // Dan, Dec 13: a typed job date is never refreshed
+                        // away — stamp jobDateTouched in the form details.
+                        invoiceDateRef.current = e.target.value;
+                        setInvoiceDate(e.target.value);
+                        markDirty();
+                        boardUpRef.current?.markJobDateTouched();
+                      }}
+                    />
                   </Field>
                   {invoiceNumber && (
                     <Field label="Job #" htmlFor="inv-jobnum" className="money">
@@ -1112,6 +1326,7 @@ export default function InvoiceEditor() {
                 onPhotosChange={setBoardUpPhotos}
                 business={activeBusiness}
                 invoiceDate={invoiceDate}
+                onJobDateFromScreenshot={onJobDateFromScreenshot}
                 jobCreatedAt={loadedInvoice?.created_at ?? null}
                 isOwner={isOwner}
                 onDeleted={() => navigate('/invoices')}

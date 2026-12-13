@@ -15,6 +15,16 @@ import {
   crewContactFor,
   measurementSummaryLines,
   syncMeasurementCount,
+  syncMeasurementQtyCount,
+  measurementQty,
+  effectiveOpeningCounts,
+  buildBoardUpCutPieces,
+  measurementBreakdown,
+  boardUpResponseMinutes,
+  wazeUrl,
+  cutCheckKey,
+  CITY_NAME_OPTIONS,
+  CITY_OPTIONS,
   chunkArray,
   estimateBoardUp,
   measuredTotals,
@@ -617,11 +627,19 @@ describe('two by fours (Dan crew-entry update, Oct 26, 2026)', () => {
       ]),
     ).toEqual({ quantity: 3, linealFeet: 24 });
   });
-  it('reports no lineal feet when any line is custom', () => {
+  it('falls back to legacy custom lineal feet on old jobs (Dan Dec 13)', () => {
     expect(
       twoByFourTotals([
         { size: '2 x 4 x 8', customLinealFeet: '', quantity: 1 },
         { size: 'Custom', customLinealFeet: '12', quantity: 2 },
+      ]),
+    ).toEqual({ quantity: 3, linealFeet: 32 });
+  });
+  it('reports no lineal feet only when a custom line has neither inches nor legacy feet', () => {
+    expect(
+      twoByFourTotals([
+        { size: '2 x 4 x 8', customLinealFeet: '', quantity: 1 },
+        { size: 'Custom', customLinealFeet: '', customLengthInches: '', quantity: 2 },
       ]),
     ).toEqual({ quantity: 3, linealFeet: null });
   });
@@ -633,8 +651,8 @@ describe('two by fours (Dan crew-entry update, Oct 26, 2026)', () => {
       ],
     });
     expect(d.twoByFours).toEqual([
-      { size: '2 x 4 x 8', customLinealFeet: '', quantity: 30 },
-      { size: 'Custom', customLinealFeet: '10', quantity: 1 },
+      { size: '2 x 4 x 8', customLinealFeet: '', customLengthInches: '', quantity: 30 },
+      { size: 'Custom', customLinealFeet: '10', customLengthInches: '', quantity: 1 },
     ]);
   });
   it('appears in the job-details output and never touches the sheet estimate', () => {
@@ -644,7 +662,7 @@ describe('two by fours (Dan crew-entry update, Oct 26, 2026)', () => {
       twoByFours: [{ size: '2 x 4 x 8', customLinealFeet: '', quantity: 2 }],
     };
     const rows = Object.fromEntries(boardUpOutputRows(d));
-    expect(rows['Job details']).toContain('Two by Fours: 2 x 4 x 8 x2');
+    expect(rows['Job details']).toContain('2x4: 2 - 2x4x8');
     expect(rows['Job details']).toContain('Two by Fours total: 2 · Total lineal feet: 16');
     expect(rows['Job details']).toContain('1 sheets est.');
     expect(twoByFourSummaryLines({ ...EMPTY_BOARDUP, twoByFours: [] })).toEqual([]);
@@ -745,5 +763,261 @@ describe('Dan Oct 26-28 port', () => {
   it('keeps the invoiced flag on round trip', () => {
     expect(asBoardUpDetails({ invoiced: true }).invoiced).toBe(true);
     expect(asBoardUpDetails({}).invoiced).toBe(false);
+  });
+});
+
+describe('Dan Dec 13: measurement "How many?" quantities', () => {
+  const d = {
+    ...EMPTY_BOARDUP,
+    windows: 2,
+    doors: 1,
+    windowMeasurements: ['36x45', '40x60'],
+    windowMeasurementQtys: [3, 1],
+    doorMeasurements: ['36x80'],
+    doorMeasurementQtys: [2],
+  };
+
+  it('measurementQty defaults to 1 and clamps to whole 1-30', () => {
+    expect(measurementQty([3], 0)).toBe(3);
+    expect(measurementQty([3], 1)).toBe(1);
+    expect(measurementQty(undefined, 0)).toBe(1);
+    expect(measurementQty([0], 0)).toBe(1);
+    expect(measurementQty([99], 0)).toBe(30);
+    expect(measurementQty([2.9], 0)).toBe(2);
+  });
+
+  it('syncMeasurementQtyCount pads with 1s and trims like syncMeasurementCount', () => {
+    expect(syncMeasurementQtyCount(3, [5])).toEqual([5, 1, 1]);
+    expect(syncMeasurementQtyCount(1, [5, 2])).toEqual([5]);
+    expect(syncMeasurementQtyCount(2, [5, 2])).toEqual([5, 2]);
+  });
+
+  it('effectiveOpeningCounts multiplies quantities; unmeasured rows count 1 each', () => {
+    expect(effectiveOpeningCounts(d)).toEqual({
+      windows: 4, doors: 2, sliders: 0, garageDoors: 0, acUnits: 0, total: 6,
+    });
+    // Stepper count beyond the measurement rows: extras count once each.
+    expect(effectiveOpeningCounts({ ...d, windows: 4 }).windows).toBe(6);
+    // Measurement rows beyond the stepper count still count their copies.
+    expect(
+      effectiveOpeningCounts({ ...EMPTY_BOARDUP, windows: 1, windowMeasurements: ['36x45', '40x60'], windowMeasurementQtys: [2, 2] }).windows,
+    ).toBe(4);
+    // No quantities recorded at all: plain stepper counts (old jobs).
+    expect(effectiveOpeningCounts({ ...EMPTY_BOARDUP, windows: 2, acUnits: 1 }).total).toBe(3);
+  });
+
+  it('measuredTotals multiplies each pair by its quantity; pairs counts copies', () => {
+    // 36x45 = 1620 x3 = 4860; 40x60 = 2400 x1; door 36x80 = 2880 x2 = 5760.
+    const totals = measuredTotals(
+      [d.windowMeasurements, d.doorMeasurements, ['18x16']],
+      [d.windowMeasurementQtys, d.doorMeasurementQtys],
+    );
+    expect(totals.sqIn).toBe(4860 + 2400 + 5760 + 288);
+    expect(totals.pairs).toBe(3 + 1 + 2 + 1);
+    // Omitting quantities keeps the old behaviour.
+    expect(measuredTotals([d.windowMeasurements]).sqIn).toBe(1620 + 2400);
+  });
+
+  it('buildBoardUpCutPieces makes one piece per copy, labels repeated, plus Other sizes', () => {
+    const pieces = buildBoardUpCutPieces({ ...d, otherOpenings: '18 x 16 display board' });
+    expect(pieces).toEqual([
+      { label: 'Window 1', w: 36, h: 45 },
+      { label: 'Window 1', w: 36, h: 45 },
+      { label: 'Window 1', w: 36, h: 45 },
+      { label: 'Window 2', w: 40, h: 60 },
+      { label: 'Door 1', w: 36, h: 80 },
+      { label: 'Door 1', w: 36, h: 80 },
+      { label: 'Other 1', w: 18, h: 16 },
+    ]);
+    // Blank/unparseable rows are skipped, numbering follows the row.
+    expect(
+      buildBoardUpCutPieces({ ...EMPTY_BOARDUP, windowMeasurements: ['', 'junk', '36x45'] }),
+    ).toEqual([{ label: 'Window 3', w: 36, h: 45 }]);
+  });
+
+  it('measurementBreakdown lists every size with qty and area, incl. Other openings', () => {
+    const rows = measurementBreakdown({ ...d, otherOpenings: '18 x 16 display board' });
+    expect(rows).toEqual([
+      { label: 'Window 1', size: '36x45', qty: 3, areaSqIn: 4860 },
+      { label: 'Window 2', size: '40x60', qty: 1, areaSqIn: 2400 },
+      { label: 'Door 1', size: '36x80', qty: 2, areaSqIn: 5760 },
+      { label: 'Other 1', size: '18x16', qty: 1, areaSqIn: 288 },
+    ]);
+    expect(rows.reduce((t, r) => t + r.areaSqIn, 0)).toBe(13308);
+  });
+
+  it('measurementSummaryLines appends x{qty} only when qty > 1', () => {
+    expect(measurementSummaryLines(d)).toEqual([
+      'Window measurements: 36x45 x3, 40x60',
+      'Door measurements: 36x80 x2',
+    ]);
+  });
+
+  it('opening counts and sheet estimate in output rows and CSV use effective counts', () => {
+    // Effective: 4W + 2D = 6 openings; raw 4*12 + 2*21 = 90 sq ft;
+    // sheets ceil(90 * 1.15 / 32) = ceil(3.23) = 4.
+    const rows = Object.fromEntries(boardUpOutputRows(d));
+    expect(rows['Job details']).toContain('6 openings (4W 2D 0S 0G)');
+    expect(rows['Job details']).toContain('4 sheets est.');
+    const csv = buildBoardUpCsv([
+      { jobNumber: 'QB-20', completed: false, createdAt: '2026-12-13T12:00:00', details: d },
+    ]);
+    expect(csv.split('\n')[1]).toContain('6 (4W 2D 0S 0G)');
+    expect(csv.split('\n')[1]).toContain(',4,');
+  });
+
+  it('sanitizer clamps quantity arrays to whole 1-30, junk becomes 1', () => {
+    const parsed = asBoardUpDetails({
+      windowMeasurementQtys: [3, 0, 99, 2.7, 'x', null],
+      doorMeasurementQtys: 'nope',
+    });
+    expect(parsed.windowMeasurementQtys).toEqual([3, 1, 30, 2, 1, 1]);
+    expect(parsed.doorMeasurementQtys).toEqual([]);
+    expect(EMPTY_BOARDUP.windowMeasurementQtys).toEqual([]);
+    expect(EMPTY_BOARDUP.acMeasurementQtys).toEqual([]);
+  });
+});
+
+describe('Dan Dec 13: 2x4 custom length in inches', () => {
+  it('converts inches / 12 x quantity into lineal feet, rounded to 2dp', () => {
+    // 78in = 6.5 ft x2 = 13; plus one standard 8 = 21.
+    expect(
+      twoByFourTotals([
+        { size: 'Custom', customLinealFeet: '', customLengthInches: '78', quantity: 2 },
+        { size: '2 x 4 x 8', customLinealFeet: '', customLengthInches: '', quantity: 1 },
+      ]),
+    ).toEqual({ quantity: 3, linealFeet: 21 });
+    // 52in / 12 = 4.333... -> 4.33.
+    expect(
+      twoByFourTotals([{ size: 'Custom', customLinealFeet: '', customLengthInches: '52', quantity: 1 }]),
+    ).toEqual({ quantity: 1, linealFeet: 4.33 });
+    // Inches win over the legacy feet field when both are present.
+    expect(
+      twoByFourTotals([{ size: 'Custom', customLinealFeet: '99', customLengthInches: '24', quantity: 1 }]).linealFeet,
+    ).toBe(2);
+  });
+
+  it('displays Dan\'s format: 2x4: {q} - 2x4x{inches} / 2x4x8 / legacy custom', () => {
+    const lines = twoByFourSummaryLines({
+      ...EMPTY_BOARDUP,
+      twoByFours: [
+        { size: 'Custom', customLinealFeet: '', customLengthInches: '78', quantity: 1 },
+        { size: '2 x 4 x 8', customLinealFeet: '', customLengthInches: '', quantity: 3 },
+        { size: 'Custom', customLinealFeet: '10', customLengthInches: '', quantity: 2 },
+      ],
+    });
+    expect(lines).toEqual([
+      '2x4: 1 - 2x4x78',
+      '2x4: 3 - 2x4x8',
+      '2x4: 2 - Custom (10 lineal feet each)',
+      'Two by Fours total: 6 · Total lineal feet: 50.5',
+    ]);
+    expect(
+      twoByFourSummaryLines({
+        ...EMPTY_BOARDUP,
+        twoByFours: [{ size: 'Custom', customLinealFeet: '', customLengthInches: '', quantity: 1 }],
+      }),
+    ).toEqual([
+      '2x4: 1 - Custom',
+      'Two by Fours total: 1 · Lineal feet not recorded for a custom line',
+    ]);
+  });
+
+  it('keeps customLengthInches on sanitizer round trip, defaulting to blank', () => {
+    const parsed = asBoardUpDetails({
+      twoByFours: [{ size: 'Custom', customLinealFeet: '', customLengthInches: '52', quantity: 2 }],
+    });
+    expect(parsed.twoByFours).toEqual([
+      { size: 'Custom', customLinealFeet: '', customLengthInches: '52', quantity: 2 },
+    ]);
+  });
+});
+
+describe('Dan Dec 13: cities, deleted photos, cut checks, and other new fields', () => {
+  it('adds Hallandale Beach to both city dropdowns, alphabetically', () => {
+    expect(CITY_NAME_OPTIONS.slice(0, 2)).toEqual(['City of Hallandale Beach', 'City of Hollywood']);
+    expect(CITY_OPTIONS.slice(0, 2)).toEqual(['Hallandale Beach Florida', 'Hollywood Florida']);
+    expect(asBoardUpDetails({ cityName: 'City of Hallandale Beach' }).cityName).toBe('City of Hallandale Beach');
+    expect(asBoardUpDetails({ city: 'Hallandale Beach Florida' }).city).toBe('Hallandale Beach Florida');
+  });
+
+  it('round-trips the new fields and drops junk', () => {
+    expect(EMPTY_BOARDUP.deletedPhotos).toEqual([]);
+    expect(EMPTY_BOARDUP.cutChecks).toEqual({});
+    expect(EMPTY_BOARDUP.cancellationPhoto).toBe('');
+    expect(EMPTY_BOARDUP.photoKeys).toEqual({});
+    expect(EMPTY_BOARDUP.jobDateTouched).toBe(false);
+    const parsed = asBoardUpDetails({
+      deletedPhotos: [
+        { path: 'w/b/1/boardup/old.jpg', removedAt: '2026-12-13T10:00:00.000Z' },
+        { path: '', removedAt: '2026-12-13T10:00:00.000Z' },
+        { removedAt: '2026-12-13T10:00:00.000Z' },
+        'junk',
+        { path: 'w/b/1/boardup/older.jpg' },
+      ],
+      cutChecks: { 'Window 1|36x45|1/1|1': 2, 'Window 1|36x45|1/1|2': 1, 'Door 1|36x80|1/1|1': 0, bad: 3, worse: '2' },
+      cancellationPhoto: 'w/b/1/boardup/cancel-x.jpg',
+      photoKeys: { 'a.jpg': 'key-1', 'b.jpg': '', 'c.jpg': 42 },
+      jobDateTouched: true,
+    });
+    expect(parsed.deletedPhotos).toEqual([
+      { path: 'w/b/1/boardup/old.jpg', removedAt: '2026-12-13T10:00:00.000Z' },
+      { path: 'w/b/1/boardup/older.jpg', removedAt: '' },
+    ]);
+    expect(parsed.cutChecks).toEqual({
+      'Window 1|36x45|1/1|1': 2,
+      'Window 1|36x45|1/1|2': 1,
+      'Door 1|36x80|1/1|1': 0,
+    });
+    expect(parsed.cancellationPhoto).toBe('w/b/1/boardup/cancel-x.jpg');
+    expect(parsed.photoKeys).toEqual({ 'a.jpg': 'key-1' });
+    expect(parsed.jobDateTouched).toBe(true);
+    const junk = asBoardUpDetails({
+      deletedPhotos: 'nope', cutChecks: [1], cancellationPhoto: 42, photoKeys: null, jobDateTouched: 'yes',
+    });
+    expect(junk.deletedPhotos).toEqual([]);
+    expect(junk.cutChecks).toEqual({});
+    expect(junk.cancellationPhoto).toBe('');
+    expect(junk.photoKeys).toEqual({});
+    expect(junk.jobDateTouched).toBe(false);
+  });
+});
+
+describe('Dan Dec 13: response time, Waze link, cut check key', () => {
+  it('boardUpResponseMinutes is call time to earliest photo EXIF time', () => {
+    expect(
+      boardUpResponseMinutes('2026-12-13T09:15', {
+        'a.jpg': '2026:12:13 10:02:30',
+        'b.jpg': '2026:12:13 09:47:00',
+      }),
+    ).toBe(32);
+    expect(boardUpResponseMinutes('2026-12-13T09:15:00', { 'a.jpg': '2026:12:13 09:15:00' })).toBe(0);
+    expect(boardUpResponseMinutes('', { 'a.jpg': '2026:12:13 09:47:00' })).toBeNull();
+    expect(boardUpResponseMinutes('2026-12-13T09:15', {})).toBeNull();
+    expect(boardUpResponseMinutes('2026-12-13T09:15', { 'a.jpg': 'not a date' })).toBeNull();
+    // First photo before the call is not a real response time.
+    expect(boardUpResponseMinutes('2026-12-13T09:15', { 'a.jpg': '2026:12:13 09:00:00' })).toBeNull();
+    expect(boardUpResponseMinutes('junk', { 'a.jpg': '2026:12:13 09:47:00' })).toBeNull();
+  });
+
+  it('wazeUrl builds a navigate link without doubling the state', () => {
+    expect(wazeUrl('123 Main St', 'Hollywood Florida', 'Florida')).toBe(
+      'https://waze.com/ul?q=123%20Main%20St%2C%20Hollywood%2C%20Florida&navigate=yes',
+    );
+    expect(wazeUrl('123 Main St', 'Hallandale Beach Florida', 'Florida')).toContain(
+      encodeURIComponent('123 Main St, Hallandale Beach, Florida'),
+    );
+    expect(wazeUrl('123 Main St', 'Hollywood', 'Florida')).toContain(
+      encodeURIComponent('123 Main St, Hollywood, Florida'),
+    );
+    expect(wazeUrl('', 'Hollywood Florida', 'Florida')).toContain(
+      encodeURIComponent('Hollywood, Florida'),
+    );
+  });
+
+  it('cutCheckKey is stable and distinguishes copies and split parts', () => {
+    expect(cutCheckKey('Window 1', 36, 45, 1, 1, 1)).toBe('Window 1|36x45|1/1|1');
+    expect(cutCheckKey('Window 1', 36, 45, 1, 1, 2)).not.toBe(cutCheckKey('Window 1', 36, 45, 1, 1, 1));
+    expect(cutCheckKey('Garage door 1', 48, 96, 2, 4, 1)).toBe('Garage door 1|48x96|2/4|1');
   });
 });

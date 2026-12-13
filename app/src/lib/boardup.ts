@@ -81,6 +81,45 @@ export interface BoardUpDetails {
   sliderMeasurements: string[];
   garageMeasurements: string[];
   acMeasurements: string[];
+  /**
+   * Dan, Dec 13: "How many?" quantity (1-30) per measurement row, parallel to
+   * the measurement arrays above. Multiplies through opening count, measured
+   * grand total, sheet estimate, breakdown, and cut list (one cut piece per
+   * copy). Missing/short arrays mean 1 per row — see measurementQty.
+   */
+  windowMeasurementQtys: number[];
+  doorMeasurementQtys: number[];
+  sliderMeasurementQtys: number[];
+  garageMeasurementQtys: number[];
+  acMeasurementQtys: number[];
+  /**
+   * Dan, Dec 13: removed photos are kept here (thumbnail, removal time,
+   * Restore, Delete forever) instead of being erased. Storage path plus the
+   * ISO timestamp of when it was removed.
+   */
+  deletedPhotos: { path: string; removedAt: string }[];
+  /**
+   * Dan, Dec 13: three-way cut-list checkmarks saved with the job, keyed by
+   * cutCheckKey. Values: 0 empty, 1 partial (half-filled amber), 2 full green.
+   */
+  cutChecks: Record<string, number>;
+  /**
+   * Dan, Dec 13: optional cancellation screenshot, information only — never
+   * in the Pictures PDF. Storage path, '' when none. Undo cancel clears it.
+   */
+  cancellationPhoto: string;
+  /**
+   * Dan, Dec 13: permanent content key per picked photo (storage path ->
+   * key), so sending the same photo again returns the existing photo
+   * instead of a second copy.
+   */
+  photoKeys: Record<string, string>;
+  /**
+   * Dan, Dec 13: true once the job date was set by hand (typed, or read from
+   * the call screenshot). A date never set by hand refreshes to the current
+   * time at save instead of saving days stale.
+   */
+  jobDateTouched: boolean;
   /** Dan's Oct 26 "Mark invoiced" flag: green Invoiced badge on the job card. */
   invoiced: boolean;
   /**
@@ -91,10 +130,18 @@ export interface BoardUpDetails {
   cancelledAt: string;
 }
 
-/** One two-by-four line: standard size or Custom with its own lineal feet. */
+/**
+ * One two-by-four line: standard size or Custom. Dan, Dec 13: a Custom line's
+ * size is a Length (inches) box — type only the cut length in inches (e.g.
+ * 52); it converts inches / 12 x quantity into lineal feet and displays as
+ * "2x4x52". customLinealFeet is the legacy pre-Dec-13 field, kept as a
+ * fallback for old jobs. customLengthInches is optional in the type only so
+ * existing line literals keep typechecking; asBoardUpDetails always fills it.
+ */
 export interface TwoByFourLine {
   size: string;
   customLinealFeet: string;
+  customLengthInches?: string;
   quantity: number;
 }
 
@@ -103,9 +150,18 @@ export const TWO_BY_FOUR_SIZES = ['2 x 4 x 8', 'Custom'];
 /** Lineal feet in one standard 2 x 4 x 8 board. */
 export const TWO_BY_FOUR_STANDARD_FEET = 8;
 
+/** Positive number parsed from a typed field, or null when blank/invalid. */
+function positiveNumber(v: string | undefined): number | null {
+  const n = parseFloat((v ?? '').trim());
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
 /**
- * Two-by-four totals: total quantity, and total lineal feet — null when any
- * line is Custom, since Dan's app records no lineal feet for a custom line.
+ * Two-by-four totals: total quantity, and total lineal feet (rounded to
+ * 2dp). A standard board is 8 lineal feet. Dan, Dec 13: a Custom line
+ * converts its Length (inches) as inches / 12 x quantity; old jobs with only
+ * the legacy customLinealFeet fall back to feet x quantity. Lineal feet is
+ * null only when a Custom line has neither inches nor legacy feet recorded.
  */
 export function twoByFourTotals(lines: readonly TwoByFourLine[]): {
   quantity: number;
@@ -113,27 +169,39 @@ export function twoByFourTotals(lines: readonly TwoByFourLine[]): {
 } {
   let quantity = 0;
   let linealFeet = 0;
-  let hasCustom = false;
+  let unrecorded = false;
   for (const line of lines) {
     const q = Math.max(1, Math.min(30, Math.floor(line.quantity) || 1));
     quantity += q;
-    if (line.size === 'Custom') hasCustom = true;
-    else linealFeet += q * TWO_BY_FOUR_STANDARD_FEET;
+    if (line.size !== 'Custom') {
+      linealFeet += q * TWO_BY_FOUR_STANDARD_FEET;
+      continue;
+    }
+    const inches = positiveNumber(line.customLengthInches);
+    const feet = positiveNumber(line.customLinealFeet);
+    if (inches !== null) linealFeet += (inches / 12) * q;
+    else if (feet !== null) linealFeet += feet * q;
+    else unrecorded = true;
   }
-  return { quantity, linealFeet: hasCustom ? null : linealFeet };
+  return { quantity, linealFeet: unrecorded ? null : Math.round(linealFeet * 100) / 100 };
 }
 
 /** One summary line per two-by-four entry, plus a totals line, for the
- * job-details output (SMS, email, PDF). Empty when no lines are entered. */
+ * job-details output (SMS, email, PDF). Empty when no lines are entered.
+ * Dan, Dec 13 display: "2x4: 1 - 2x4x78" for a custom length in inches,
+ * standard boards read "2x4x8". */
 export function twoByFourSummaryLines(d: BoardUpDetails): string[] {
   if (d.twoByFours.length === 0) return [];
   const lines = d.twoByFours.map((line) => {
     const q = Math.max(1, Math.min(30, Math.floor(line.quantity) || 1));
     if (line.size === 'Custom') {
+      const inches = (line.customLengthInches ?? '').trim();
+      if (positiveNumber(inches) !== null) return `2x4: ${q} - 2x4x${inches}`;
       const feet = line.customLinealFeet.trim();
-      return `Two by Fours: Custom x${q}${feet ? ` (${feet} lineal feet each)` : ''}`;
+      if (positiveNumber(feet) !== null) return `2x4: ${q} - Custom (${feet} lineal feet each)`;
+      return `2x4: ${q} - Custom`;
     }
-    return `Two by Fours: ${line.size} x${q}`;
+    return `2x4: ${q} - 2x4x8`;
   });
   const totals = twoByFourTotals(d.twoByFours);
   lines.push(
@@ -203,11 +271,22 @@ export const EMPTY_BOARDUP: BoardUpDetails = {
   sliderMeasurements: [],
   garageMeasurements: [],
   acMeasurements: [],
+  windowMeasurementQtys: [],
+  doorMeasurementQtys: [],
+  sliderMeasurementQtys: [],
+  garageMeasurementQtys: [],
+  acMeasurementQtys: [],
+  deletedPhotos: [],
+  cutChecks: {},
+  cancellationPhoto: '',
+  photoKeys: {},
+  jobDateTouched: false,
   invoiced: false,
   cancelledAt: '',
 };
 
 export const CITY_NAME_OPTIONS = [
+  'City of Hallandale Beach',
   'City of Hollywood',
   'City of Lauderdale Lakes',
   'City of Lauderhill',
@@ -220,6 +299,7 @@ export const CITY_NAME_OPTIONS = [
 ];
 
 export const CITY_OPTIONS = [
+  'Hallandale Beach Florida',
   'Hollywood Florida',
   'Lauderdale Lakes Florida',
   'Lauderhill Florida',
@@ -404,18 +484,83 @@ export function syncMeasurementCount(count: number, arr: string[]): string[] {
   return next;
 }
 
-/** One summary line per opening type that has any measurements, e.g. "Window measurements: 36x45, 40x60". */
+/** Keeps a "How many?" quantity array the same length as its opening count,
+ * padding new rows with 1 (Dan, Dec 13: quantity dropdown, 1 to 30). */
+export function syncMeasurementQtyCount(count: number, arr: number[]): number[] {
+  const next = arr.slice(0, count);
+  while (next.length < count) next.push(1);
+  return next;
+}
+
+/** "How many?" for measurement row i: the stored quantity clamped to a
+ * whole 1-30, defaulting to 1 when the row has none recorded. */
+export function measurementQty(qtys: readonly number[] | undefined, i: number): number {
+  const q = qtys?.[i];
+  if (typeof q !== 'number' || !Number.isFinite(q)) return 1;
+  return Math.max(1, Math.min(30, Math.floor(q) || 1));
+}
+
+export interface EffectiveOpeningCounts {
+  windows: number;
+  doors: number;
+  sliders: number;
+  garageDoors: number;
+  acUnits: number;
+  total: number;
+}
+
+/**
+ * Opening counts with each measurement row's "How many?" quantity multiplied
+ * in (Dan, Dec 13). Per type, iterate max(stepper count, measurement rows)
+ * rows summing quantities — rows past the quantity array count 1 each, so
+ * unmeasured openings still count once, and measurement rows beyond the
+ * stepper count still count their copies.
+ */
+export function effectiveOpeningCounts(
+  d: Pick<
+    BoardUpDetails,
+    | 'windows' | 'doors' | 'sliders' | 'garageDoors' | 'acUnits'
+    | 'windowMeasurements' | 'doorMeasurements' | 'sliderMeasurements'
+    | 'garageMeasurements' | 'acMeasurements'
+    | 'windowMeasurementQtys' | 'doorMeasurementQtys' | 'sliderMeasurementQtys'
+    | 'garageMeasurementQtys' | 'acMeasurementQtys'
+  >,
+): EffectiveOpeningCounts {
+  const countFor = (count: number, rows: readonly string[], qtys: readonly number[]): number => {
+    const n = Math.max(Math.max(0, Math.floor(count) || 0), rows.length);
+    let sum = 0;
+    for (let i = 0; i < n; i++) sum += measurementQty(qtys, i);
+    return sum;
+  };
+  const windows = countFor(d.windows, d.windowMeasurements, d.windowMeasurementQtys);
+  const doors = countFor(d.doors, d.doorMeasurements, d.doorMeasurementQtys);
+  const sliders = countFor(d.sliders, d.sliderMeasurements, d.sliderMeasurementQtys);
+  const garageDoors = countFor(d.garageDoors, d.garageMeasurements, d.garageMeasurementQtys);
+  const acUnits = countFor(d.acUnits, d.acMeasurements, d.acMeasurementQtys);
+  return { windows, doors, sliders, garageDoors, acUnits, total: windows + doors + sliders + garageDoors + acUnits };
+}
+
+/** One summary line per opening type that has any measurements, e.g.
+ * "Window measurements: 36x45, 40x60". A "How many?" quantity above 1 is
+ * appended to its size, e.g. "36x45 x3" (Dan, Dec 13). */
 export function measurementSummaryLines(d: BoardUpDetails): string[] {
-  const groups: [string, string[]][] = [
-    ['Window', d.windowMeasurements],
-    ['Door', d.doorMeasurements],
-    ['Slider / patio', d.sliderMeasurements],
-    ['Garage door', d.garageMeasurements],
-    ['AC', d.acMeasurements],
+  const groups: [string, string[], number[]][] = [
+    ['Window', d.windowMeasurements, d.windowMeasurementQtys],
+    ['Door', d.doorMeasurements, d.doorMeasurementQtys],
+    ['Slider / patio', d.sliderMeasurements, d.sliderMeasurementQtys],
+    ['Garage door', d.garageMeasurements, d.garageMeasurementQtys],
+    ['AC', d.acMeasurements, d.acMeasurementQtys],
   ];
   return groups
-    .map(([label, arr]) => {
-      const vals = arr.map((s) => s.trim()).filter(Boolean);
+    .map(([label, arr, qtys]) => {
+      const vals = arr
+        .map((s, i) => {
+          const v = s.trim();
+          if (!v) return '';
+          const q = measurementQty(qtys, i);
+          return q > 1 ? `${v} x${q}` : v;
+        })
+        .filter(Boolean);
       return vals.length > 0 ? `${label} measurements: ${vals.join(', ')}` : null;
     })
     .filter((l): l is string => l !== null);
@@ -482,19 +627,35 @@ export interface MeasuredTotals {
   pairs: number;
 }
 
+/** Parse a "36x45" / "36.25 x 50" measurement, or null when blank/unparseable. */
+function parseMeasurement(m: string | undefined): { w: number; h: number } | null {
+  const match = /^\s*(\d+(?:\.\d+)?)\s*x\s*(\d+(?:\.\d+)?)\s*$/i.exec(m ?? '');
+  if (!match) return null;
+  return { w: parseFloat(match[1]), h: parseFloat(match[2]) };
+}
+
+/**
+ * Measured grand total. Dan, Dec 13: `quantities` is a parallel
+ * array-of-arrays of "How many?" values — each pair's rounded-up square
+ * inches are multiplied by its quantity, and pairs counts copies. Lists
+ * without a quantities entry (e.g. Other-opening sizes) count 1 each, so
+ * omitting `quantities` keeps the pre-Dec-13 behaviour exactly.
+ */
 export function measuredTotals(
   measurements: readonly (readonly string[])[],
+  quantities?: readonly (readonly number[])[],
 ): MeasuredTotals {
   let sqIn = 0;
   let pairs = 0;
-  for (const list of measurements) {
-    for (const m of list) {
-      const match = /^\s*(\d+(?:\.\d+)?)\s*x\s*(\d+(?:\.\d+)?)\s*$/i.exec(m ?? '');
-      if (!match) continue;
-      sqIn += Math.ceil(parseFloat(match[1]) * parseFloat(match[2]));
-      pairs += 1;
-    }
-  }
+  measurements.forEach((list, li) => {
+    list.forEach((m, i) => {
+      const parsed = parseMeasurement(m);
+      if (!parsed) return;
+      const q = measurementQty(quantities?.[li], i);
+      sqIn += Math.ceil(parsed.w * parsed.h) * q;
+      pairs += q;
+    });
+  });
   return { sqIn, sqFt: sqIn / 144, pairs };
 }
 
@@ -528,6 +689,106 @@ export interface CutPiece {
   label: string;
   w: number;
   h: number;
+}
+
+/** Measurement groups in display order: label, sizes, "How many?" quantities. */
+function measurementGroups(
+  d: Pick<
+    BoardUpDetails,
+    | 'windowMeasurements' | 'doorMeasurements' | 'sliderMeasurements'
+    | 'garageMeasurements' | 'acMeasurements'
+    | 'windowMeasurementQtys' | 'doorMeasurementQtys' | 'sliderMeasurementQtys'
+    | 'garageMeasurementQtys' | 'acMeasurementQtys'
+  >,
+): [string, string[], number[]][] {
+  return [
+    ['Window', d.windowMeasurements, d.windowMeasurementQtys],
+    ['Door', d.doorMeasurements, d.doorMeasurementQtys],
+    ['Slider', d.sliderMeasurements, d.sliderMeasurementQtys],
+    ['Garage door', d.garageMeasurements, d.garageMeasurementQtys],
+    ['AC', d.acMeasurements, d.acMeasurementQtys],
+  ];
+}
+
+/**
+ * Cut-list pieces from every measurement on the job (Dan, Dec 13): each
+ * parseable measurement is replicated once per "How many?" copy, copies
+ * repeating the same label ("Window 1" three times for a quantity of 3),
+ * plus sizes found in Other opening information as "Other 1", "Other 2", …
+ * Blank/unparseable rows are skipped. Feed the result to buildCutList.
+ */
+export function buildBoardUpCutPieces(
+  d: Pick<
+    BoardUpDetails,
+    | 'windowMeasurements' | 'doorMeasurements' | 'sliderMeasurements'
+    | 'garageMeasurements' | 'acMeasurements'
+    | 'windowMeasurementQtys' | 'doorMeasurementQtys' | 'sliderMeasurementQtys'
+    | 'garageMeasurementQtys' | 'acMeasurementQtys'
+    | 'otherOpenings'
+  >,
+): CutPiece[] {
+  const pieces: CutPiece[] = [];
+  for (const [label, arr, qtys] of measurementGroups(d)) {
+    arr.forEach((m, i) => {
+      const parsed = parseMeasurement(m);
+      if (!parsed) return;
+      const q = measurementQty(qtys, i);
+      for (let copy = 0; copy < q; copy++) {
+        pieces.push({ label: `${label} ${i + 1}`, w: parsed.w, h: parsed.h });
+      }
+    });
+  }
+  otherOpeningSizes(d.otherOpenings).forEach((m, i) => {
+    const parsed = parseMeasurement(m);
+    if (parsed) pieces.push({ label: `Other ${i + 1}`, w: parsed.w, h: parsed.h });
+  });
+  return pieces;
+}
+
+export interface MeasurementBreakdownEntry {
+  label: string;
+  size: string;
+  qty: number;
+  /** ceil(w x h) x qty, square inches. */
+  areaSqIn: number;
+}
+
+/**
+ * Every parseable measurement with its quantity and area, for Dan's
+ * Dec 13 Show details / Hide details breakdown. Includes sizes found in
+ * Other opening information (quantity 1). Areas sum to the measured grand
+ * total when the same measurements feed measuredTotals.
+ */
+export function measurementBreakdown(
+  d: Pick<
+    BoardUpDetails,
+    | 'windowMeasurements' | 'doorMeasurements' | 'sliderMeasurements'
+    | 'garageMeasurements' | 'acMeasurements'
+    | 'windowMeasurementQtys' | 'doorMeasurementQtys' | 'sliderMeasurementQtys'
+    | 'garageMeasurementQtys' | 'acMeasurementQtys'
+    | 'otherOpenings'
+  >,
+): MeasurementBreakdownEntry[] {
+  const out: MeasurementBreakdownEntry[] = [];
+  for (const [label, arr, qtys] of measurementGroups(d)) {
+    arr.forEach((m, i) => {
+      const parsed = parseMeasurement(m);
+      if (!parsed) return;
+      const qty = measurementQty(qtys, i);
+      out.push({
+        label: `${label} ${i + 1}`,
+        size: m.trim(),
+        qty,
+        areaSqIn: Math.ceil(parsed.w * parsed.h) * qty,
+      });
+    });
+  }
+  otherOpeningSizes(d.otherOpenings).forEach((m, i) => {
+    const parsed = parseMeasurement(m);
+    if (!parsed) return;
+    out.push({ label: `Other ${i + 1}`, size: m, qty: 1, areaSqIn: Math.ceil(parsed.w * parsed.h) });
+  });
+  return out;
 }
 
 export interface CutPlacement extends CutPiece {
@@ -686,6 +947,95 @@ export function boardUpCancelMinutes(
   return Math.floor((cancelled - start) / 60000);
 }
 
+/**
+ * Dan, Dec 13: response time — whole minutes from the call time to the
+ * first (earliest) job photo's EXIF capture time. callTime is the
+ * datetime-local value ("YYYY-MM-DDTHH:mm", seconds/ISO offset tolerated);
+ * photoTakenAt values are raw EXIF "YYYY:MM:DD HH:MM:SS". Both are read as
+ * local wall-clock time. Null when either side is missing/unparseable or
+ * the first photo predates the call.
+ */
+export function boardUpResponseMinutes(
+  callTime: string,
+  photoTakenAt: Record<string, string>,
+): number | null {
+  const call = parseCallTime(callTime);
+  if (call === null) return null;
+  let earliest: number | null = null;
+  for (const v of Object.values(photoTakenAt ?? {})) {
+    const t = parseExifTime(v);
+    if (t !== null && (earliest === null || t < earliest)) earliest = t;
+  }
+  if (earliest === null || earliest < call) return null;
+  return Math.floor((earliest - call) / 60000);
+}
+
+/** Local wall-clock epoch ms for a datetime-local / ISO call time, or null. */
+function parseCallTime(v: string): number | null {
+  const s = (v ?? '').trim();
+  if (!s) return null;
+  // An explicit offset/Z means the string already pins an instant.
+  if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(s)) {
+    const t = new Date(s).getTime();
+    return Number.isNaN(t) ? null : t;
+  }
+  const m = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?/.exec(s);
+  if (!m) return null;
+  return localEpoch(+m[1], +m[2], +m[3], +m[4], +m[5], +(m[6] ?? 0));
+}
+
+/** Local wall-clock epoch ms for a raw EXIF "YYYY:MM:DD HH:MM:SS", or null. */
+function parseExifTime(v: string): number | null {
+  const m = /^(\d{4}):(\d{2}):(\d{2}) (\d{2}):(\d{2})(?::(\d{2}))?$/.exec((v ?? '').trim());
+  if (!m) return null;
+  return localEpoch(+m[1], +m[2], +m[3], +m[4], +m[5], +(m[6] ?? 0));
+}
+
+/** Epoch ms for local date/time parts; null when a part is out of range
+ * (Date would otherwise roll e.g. month 13 into the next year). */
+function localEpoch(y: number, mo: number, d: number, h: number, mi: number, s: number): number | null {
+  if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || s > 59) return null;
+  const date = new Date(y, mo - 1, d, h, mi, s);
+  if (date.getFullYear() !== y || date.getMonth() !== mo - 1 || date.getDate() !== d) return null;
+  return date.getTime();
+}
+
+/**
+ * Dan, Dec 13: tap-through Waze navigation link for a job address, used on
+ * History cards and under Street address in the form. City values look like
+ * "Hollywood Florida", so the trailing state is stripped before the state
+ * field is appended — "123 Main St, Hollywood, Florida", never doubled.
+ */
+export function wazeUrl(streetAddress: string, city: string, state: string): string {
+  const st = state.trim() || 'Florida';
+  const cityName = city
+    .trim()
+    .replace(/^Other$/i, '')
+    .replace(/,?\s+Florida$/i, '')
+    .replace(new RegExp(`,?\\s+${st.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i'), '')
+    .trim();
+  const query = [streetAddress.trim(), cityName, st].filter(Boolean).join(', ');
+  return `https://waze.com/ul?q=${encodeURIComponent(query)}&navigate=yes`;
+}
+
+/**
+ * Stable key for a cut-list piece's three-way checkmark (Dan, Dec 13),
+ * stored in BoardUpDetails.cutChecks. part/partCount identify a split part
+ * of an oversized opening (1/1 when unsplit); occurrence distinguishes
+ * identical pieces — e.g. the copies of a "How many?" quantity, which share
+ * label and size. Callers number occurrences in cut-list order.
+ */
+export function cutCheckKey(
+  label: string,
+  w: number,
+  h: number,
+  part: number,
+  partCount: number,
+  occurrence: number,
+): string {
+  return `${label}|${w}x${h}|${part}/${partCount}|${occurrence}`;
+}
+
 export interface BoardUpOutputOptions {
   /** ISO timestamp of when the job came in (invoice created_at); defaults to now. */
   jobDateTime?: string | null;
@@ -699,8 +1049,11 @@ export interface BoardUpOutputOptions {
  * three read identically.
  */
 export function boardUpOutputRows(d: BoardUpDetails, opts: BoardUpOutputOptions = {}): [string, string][] {
-  const est = estimateBoardUp(d.windows, d.doors, d.sliders, d.garageDoors, d.acUnits);
-  const total = d.windows + d.doors + d.sliders + d.garageDoors + d.acUnits;
+  // Dan, Dec 13: "How many?" quantities multiply through the opening count
+  // and the sheet estimate.
+  const counts = effectiveOpeningCounts(d);
+  const est = estimateBoardUp(counts.windows, counts.doors, counts.sliders, counts.garageDoors, counts.acUnits);
+  const total = counts.total;
   const cityState = d.city
     ? `${d.city.replace(/ Florida$/, '')}, ${d.state.trim() || 'Florida'}`
     : '';
@@ -715,8 +1068,8 @@ export function boardUpOutputRows(d: BoardUpDetails, opts: BoardUpOutputOptions 
   })();
   const detailParts = [
     d.callerName.trim() ? `Caller: ${d.callerName.trim()}` : null,
-    `${total} openings (${d.windows}W ${d.doors}D ${d.sliders}S ${d.garageDoors}G${
-      d.acUnits > 0 ? ` ${d.acUnits}A` : ''
+    `${total} openings (${counts.windows}W ${counts.doors}D ${counts.sliders}S ${counts.garageDoors}G${
+      counts.acUnits > 0 ? ` ${counts.acUnits}A` : ''
     }) — ${est.sheets} sheets est.`,
     ...measurementSummaryLines(d),
     ...lockSummaryLines(d),
@@ -797,8 +1150,9 @@ export function buildBoardUpCsv(rows: BoardUpCsvRow[]): string {
   const lines = [header.join(',')];
   for (const r of rows) {
     const d = r.details;
-    const est = estimateBoardUp(d.windows, d.doors, d.sliders, d.garageDoors, d.acUnits);
-    const total = d.windows + d.doors + d.sliders + d.garageDoors + d.acUnits;
+    const counts = effectiveOpeningCounts(d);
+    const est = estimateBoardUp(counts.windows, counts.doors, counts.sliders, counts.garageDoors, counts.acUnits);
+    const total = counts.total;
     const cityState = d.city
       ? `${d.city.replace(/ Florida$/, '')}, ${d.state.trim() || 'Florida'}`
       : '';
@@ -818,8 +1172,8 @@ export function buildBoardUpCsv(rows: BoardUpCsvRow[]): string {
         `${d.urgency}${d.neededBy ? ` (needed by ${fmtDateTime(d.neededBy)})` : ''}`,
         `${d.crew}${d.additionalCrew.trim() ? ` + ${d.additionalCrew.trim()}` : ''}`,
         d.callerName.trim(),
-        `${total} (${d.windows}W ${d.doors}D ${d.sliders}S ${d.garageDoors}G${
-          d.acUnits > 0 ? ` ${d.acUnits}A` : ''
+        `${total} (${counts.windows}W ${counts.doors}D ${counts.sliders}S ${counts.garageDoors}G${
+          counts.acUnits > 0 ? ` ${counts.acUnits}A` : ''
         })`,
         measurementSummaryLines(d).join('; '),
         lockSummaryLines(d).join('; '),
@@ -861,6 +1215,44 @@ export function asBoardUpDetails(raw: unknown): BoardUpDetails {
     const out: Record<string, string> = {};
     for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
       if (typeof val === 'string' && /^\d{4}:\d{2}:\d{2} \d{2}:\d{2}(:\d{2})?$/.test(val)) out[k] = val;
+    }
+    return out;
+  };
+  /** "How many?" quantities parallel to a measurement array: each entry a
+   * whole 1-30 (junk becomes 1, preserving row alignment). */
+  const qtyArr = (v: unknown): number[] =>
+    Array.isArray(v)
+      ? v.map((x) =>
+          typeof x === 'number' && Number.isFinite(x)
+            ? Math.max(1, Math.min(30, Math.floor(x) || 1))
+            : 1,
+        )
+      : [];
+  /** Removed photos: keep {path, removedAt} entries with a real path. */
+  const deletedPhotoArr = (v: unknown): { path: string; removedAt: string }[] =>
+    Array.isArray(v)
+      ? v.flatMap((x) => {
+          if (!x || typeof x !== 'object') return [];
+          const e = x as { path?: unknown; removedAt?: unknown };
+          if (typeof e.path !== 'string' || e.path === '') return [];
+          return [{ path: e.path, removedAt: typeof e.removedAt === 'string' ? e.removedAt : '' }];
+        })
+      : [];
+  /** Cut checkmarks: only the three-way values 0 (empty), 1 (partial), 2 (full). */
+  const cutCheckMap = (v: unknown): Record<string, number> => {
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return {};
+    const out: Record<string, number> = {};
+    for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+      if (val === 0 || val === 1 || val === 2) out[k] = val;
+    }
+    return out;
+  };
+  /** Permanent photo content keys: storage path -> non-empty string key. */
+  const photoKeyMap = (v: unknown): Record<string, string> => {
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return {};
+    const out: Record<string, string> = {};
+    for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+      if (typeof val === 'string' && val !== '') out[k] = val;
     }
     return out;
   };
@@ -909,6 +1301,7 @@ export function asBoardUpDetails(raw: unknown): BoardUpDetails {
               ? (l.size as string)
               : '2 x 4 x 8',
             customLinealFeet: typeof l.customLinealFeet === 'string' ? l.customLinealFeet : '',
+            customLengthInches: typeof l.customLengthInches === 'string' ? l.customLengthInches : '',
             quantity:
               typeof l.quantity === 'number' && Number.isFinite(l.quantity)
                 ? Math.max(1, Math.min(30, Math.floor(l.quantity)))
@@ -926,6 +1319,16 @@ export function asBoardUpDetails(raw: unknown): BoardUpDetails {
     sliderMeasurements: strArr(r.sliderMeasurements),
     garageMeasurements: strArr(r.garageMeasurements),
     acMeasurements: strArr(r.acMeasurements),
+    windowMeasurementQtys: qtyArr(r.windowMeasurementQtys),
+    doorMeasurementQtys: qtyArr(r.doorMeasurementQtys),
+    sliderMeasurementQtys: qtyArr(r.sliderMeasurementQtys),
+    garageMeasurementQtys: qtyArr(r.garageMeasurementQtys),
+    acMeasurementQtys: qtyArr(r.acMeasurementQtys),
+    deletedPhotos: deletedPhotoArr(r.deletedPhotos),
+    cutChecks: cutCheckMap(r.cutChecks),
+    cancellationPhoto: str(r.cancellationPhoto),
+    photoKeys: photoKeyMap(r.photoKeys),
+    jobDateTouched: r.jobDateTouched === true,
     invoiced: r.invoiced === true,
     cancelledAt: str(r.cancelledAt),
   };

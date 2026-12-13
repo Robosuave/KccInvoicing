@@ -113,12 +113,12 @@ export async function uploadBoardUpPhoto(
 }
 
 /**
- * Uploads the picture of the incoming call to private storage. Returns the
- * storage path (recorded in boardup_details.callPhoto). Dan, Nov 7: the call
- * picture is information only — a `call-photo-` path keeps it separate from
+ * Uploads an information-only board-up picture (call picture, cancellation
+ * screenshot) to private storage. The prefixed path keeps it separate from
  * boardup_details.photos, so it never enters the job photos or any PDF.
  */
-export async function uploadBoardUpCallPhoto(
+async function uploadBoardUpInfoPhoto(
+  prefix: string,
   workspaceId: string,
   businessId: string,
   invoiceId: string,
@@ -132,12 +132,42 @@ export async function uploadBoardUpCallPhoto(
   const ext = (file.name.split('.').pop() || 'jpg').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 4) || 'jpg';
   const stamp = Date.now().toString(36);
   const rand = Math.random().toString(36).slice(2, 8);
-  const path = `${workspaceId}/${businessId}/${invoiceId}/boardup/call-photo-${stamp}-${rand}.${ext}`;
+  const path = `${workspaceId}/${businessId}/${invoiceId}/boardup/${prefix}-${stamp}-${rand}.${ext}`;
   const { error } = await sb.storage
     .from(BUCKET)
     .upload(path, file, { contentType: file.type || 'image/jpeg', upsert: false });
   if (error) throw error;
   return path;
+}
+
+/**
+ * Uploads the picture of the incoming call to private storage. Returns the
+ * storage path (recorded in boardup_details.callPhoto). Dan, Nov 7: the call
+ * picture is information only — a `call-photo-` path keeps it separate from
+ * boardup_details.photos, so it never enters the job photos or any PDF.
+ */
+export async function uploadBoardUpCallPhoto(
+  workspaceId: string,
+  businessId: string,
+  invoiceId: string,
+  file: File,
+): Promise<string> {
+  return uploadBoardUpInfoPhoto('call-photo', workspaceId, businessId, invoiceId, file);
+}
+
+/**
+ * Uploads the cancellation screenshot to private storage. Returns the
+ * storage path (recorded in boardup_details.cancellationPhoto). Dan,
+ * Dec 13: information only, never in the Pictures PDF — a
+ * `cancellation-photo-` path keeps it separate from boardup_details.photos.
+ */
+export async function uploadBoardUpCancellationPhoto(
+  workspaceId: string,
+  businessId: string,
+  invoiceId: string,
+  file: File,
+): Promise<string> {
+  return uploadBoardUpInfoPhoto('cancellation-photo', workspaceId, businessId, invoiceId, file);
 }
 
 /** Removes a board-up job photo from storage. */

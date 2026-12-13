@@ -14,10 +14,51 @@ import { Alert, BackButton, Button, EmptyState, Modal, SetupRequired, TextField 
 import {
   asBoardUpDetails,
   boardUpCancelMinutes,
+  boardUpResponseMinutes,
   buildBoardUpCsv,
+  effectiveOpeningCounts,
   estimateBoardUp,
   formatBoardUpDateTime,
+  wazeUrl,
+  type BoardUpDetails,
 } from '../lib/boardup';
+import { boardUpPhotoUrl, removeBoardUpPhoto } from '../data/attachments';
+import { readCallTimeFromScreenshot } from '../lib/callScreenshotOcr';
+
+/** Dan, Dec 13 History status dropdown (board-up jobs only). */
+type BoardUpStatusFilter = 'all' | 'open' | 'done' | 'invoiced' | 'cancelled' | 'emergency';
+
+function matchesBoardUpStatus(d: Invoice, details: BoardUpDetails, status: BoardUpStatusFilter): boolean {
+  switch (status) {
+    case 'open':
+      return !d.completed && !details.cancelledAt;
+    case 'done':
+      return !!d.completed;
+    case 'invoiced':
+      return details.invoiced;
+    case 'cancelled':
+      return !!details.cancelledAt;
+    case 'emergency':
+      return details.urgency.startsWith('Emergency');
+    default:
+      return true;
+  }
+}
+
+/** Today in local time as YYYY-MM-DD, for the TODAY badge / OCR date anchor. */
+function localToday(): string {
+  const t = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${t.getFullYear()}-${pad(t.getMonth() + 1)}-${pad(t.getDate())}`;
+}
+
+/** ISO timestamp -> `datetime-local` value in local time ('' when invalid). */
+function isoToLocalInput(iso: string): string {
+  const date = new Date(iso);
+  if (!iso || Number.isNaN(date.getTime())) return '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
 
 export default function Invoices() {
   const { activeBusiness, notConfigured, isOwner, loading: businessesLoading } = useBusiness();
@@ -47,6 +88,13 @@ export default function Invoices() {
   const [bulkTarget, setBulkTarget] = useState<Invoice[] | null>(null);
   const [bulkDeleting, setBulkDeleting] = useState(false);
   const [bulkError, setBulkError] = useState<string | null>(null);
+  // Dan, Dec 13 History upgrades (board-up context only): status dropdown,
+  // lazily-loaded call-picture thumbnails, and per-job OCR status lines.
+  const [boardUpStatus, setBoardUpStatus] = useState<BoardUpStatusFilter>('all');
+  const [callPhotoUrls, setCallPhotoUrls] = useState<Record<string, string>>({});
+  const [callPhotoErrors, setCallPhotoErrors] = useState<Record<string, string>>({});
+  const [callOcrBusyId, setCallOcrBusyId] = useState<string | null>(null);
+  const [callOcrMessages, setCallOcrMessages] = useState<Record<string, string>>({});
 
   const load = async () => {
     if (!activeBusiness) return;
@@ -104,7 +152,8 @@ export default function Invoices() {
       jobs++;
       const d = asBoardUpDetails(inv.boardup_details);
       if (d.urgency.startsWith('Emergency')) emergency++;
-      sheets += estimateBoardUp(d.windows, d.doors, d.sliders, d.garageDoors, d.acUnits).sheets;
+      const counts = effectiveOpeningCounts(d);
+      sheets += estimateBoardUp(counts.windows, counts.doors, counts.sliders, counts.garageDoors, counts.acUnits).sheets;
     }
     return { jobs, emergency, sheets };
   }, [invoices, isBoardUp]);
@@ -225,11 +274,97 @@ export default function Invoices() {
   const toggleCancelled = async (d: Invoice) => {
     try {
       const details = asBoardUpDetails(d.boardup_details);
-      const cancelledAt = details.cancelledAt ? '' : new Date().toISOString();
-      await setBoardUpCancelled(d.id, { ...details, cancelledAt });
+      if (details.cancelledAt) {
+        // Dan, Dec 13: undo cancel clears the stamp AND the cancellation
+        // screenshot (storage file deleted, best-effort), mirroring the form.
+        const screenshotPath = details.cancellationPhoto;
+        await setBoardUpCancelled(d.id, { ...details, cancelledAt: '', cancellationPhoto: '' });
+        if (screenshotPath) void removeBoardUpPhoto(screenshotPath).catch(() => undefined);
+      } else {
+        await setBoardUpCancelled(d.id, { ...details, cancelledAt: new Date().toISOString() });
+      }
       await load();
     } catch (e) {
       alert(e instanceof Error ? e.message : 'Update failed.');
+    }
+  };
+
+  /**
+   * Dan, Dec 13: cancelled time is editable from History; minutes from
+   * start recalculate from the new stamp. Optimistic local update (no
+   * reload) so the datetime input keeps focus while it is being edited;
+   * a failed save reloads the stored value.
+   */
+  const updateCancelledTime = async (d: Invoice, details: BoardUpDetails, value: string) => {
+    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(value)) return;
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return;
+    const next = { ...details, cancelledAt: date.toISOString() };
+    setInvoices((prev) => prev.map((inv) => (inv.id === d.id ? { ...inv, boardup_details: next } : inv)));
+    try {
+      await setBoardUpCancelled(d.id, next);
+    } catch (e) {
+      alert(e instanceof Error ? e.message : 'Update failed.');
+      await load();
+    }
+  };
+
+  /** Signed URL for the call picture, fetched only when its dropdown opens. */
+  const loadCallPhotoUrl = async (d: Invoice, details: BoardUpDetails) => {
+    if (!details.callPhoto) return;
+    try {
+      const url = await boardUpPhotoUrl(details.callPhoto);
+      setCallPhotoUrls((prev) => ({ ...prev, [d.id]: url }));
+      setCallPhotoErrors((prev) => {
+        const next = { ...prev };
+        delete next[d.id];
+        return next;
+      });
+    } catch {
+      setCallPhotoErrors((prev) => ({ ...prev, [d.id]: 'Could not load the call picture.' }));
+    }
+  };
+
+  /**
+   * Dan, Dec 13: History one-tap fill — read the call time out of the stored
+   * screenshot. A successful read also sets the job time and marks the job
+   * date touched (the job DATE itself is the editor's invoice_date, which
+   * this page cannot change, so a differing read date is noted inline).
+   * Persisted as a whole boardup_details blob via setBoardUpCancelled,
+   * the existing whole-blob update for this page.
+   */
+  const readCallTime = async (d: Invoice, details: BoardUpDetails) => {
+    if (!details.callPhoto || callOcrBusyId) return;
+    setCallOcrBusyId(d.id);
+    setCallOcrMessages((prev) => ({ ...prev, [d.id]: 'Reading the time from the screenshot…' }));
+    try {
+      const url = await boardUpPhotoUrl(details.callPhoto);
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const anchor = /^\d{4}-\d{2}-\d{2}$/.test((d.invoice_date ?? '').trim())
+        ? (d.invoice_date ?? '').trim()
+        : localToday();
+      const value = await readCallTimeFromScreenshot(await res.blob(), anchor);
+      if (!value) {
+        setCallOcrMessages((prev) => ({ ...prev, [d.id]: "Couldn't read a time — type it in" }));
+        return;
+      }
+      const next = { ...details, callTime: value, jobTime: value.slice(11, 16), jobDateTouched: true };
+      await setBoardUpCancelled(d.id, next);
+      // Optimistic, no reload: a reload would collapse the open dropdown.
+      setInvoices((prev) => prev.map((inv) => (inv.id === d.id ? { ...inv, boardup_details: next } : inv)));
+      const readDate = value.slice(0, 10);
+      setCallOcrMessages((prev) => ({
+        ...prev,
+        [d.id]:
+          readDate !== anchor
+            ? `Call time read from screenshot. The job date still shows ${anchor} — change it to ${readDate} in the job to match the call.`
+            : 'Call time read from screenshot',
+      }));
+    } catch {
+      setCallOcrMessages((prev) => ({ ...prev, [d.id]: "Couldn't read a time — type it in" }));
+    } finally {
+      setCallOcrBusyId(null);
     }
   };
 
@@ -254,10 +389,18 @@ export default function Invoices() {
   };
 
   const q = search.trim().toLowerCase();
+  const statusFilterActive = isBoardUp && boardUpStatus !== 'all';
   const visible = invoices
     .filter((d) => {
       if (overdueOnly && !isOverdue(d)) return false;
+      // Dan, Dec 13: a chosen History status shows only matching board-up
+      // jobs; at All statuses every row (board-up or not) is unaffected.
+      if (statusFilterActive) {
+        if (d.template !== 'boardup') return false;
+        if (!matchesBoardUpStatus(d, asBoardUpDetails(d.boardup_details), boardUpStatus)) return false;
+      }
       if (!q) return true;
+      const bu = d.template === 'boardup' ? asBoardUpDetails(d.boardup_details) : null;
       const hay = [
         d.invoice_number ?? '',
         d.po_number ?? '',
@@ -265,6 +408,20 @@ export default function Invoices() {
         d.property_address ?? '',
         d.agent_name ?? '',
         d.customer_id ? customers[d.customer_id]?.name ?? '' : '',
+        // Dan, Dec 13: board-up search covers address, city, customer,
+        // case, officer, and crew.
+        ...(bu
+          ? [
+              bu.streetAddress,
+              bu.city,
+              bu.cityName,
+              bu.otherCustomerName,
+              bu.caseNumber,
+              bu.requestingOfficer,
+              bu.crew,
+              bu.additionalCrew,
+            ]
+          : []),
       ]
         .join(' ')
         .toLowerCase();
@@ -291,12 +448,29 @@ export default function Invoices() {
         </Link>
         <div style={{ flex: 1, minWidth: 200, maxWidth: 340 }}>
           <TextField
-            placeholder="Search address, invoice #, agent…"
-            aria-label="Search invoices"
+            placeholder={isBoardUp ? 'Search by address' : 'Search address, invoice #, agent…'}
+            aria-label={isBoardUp ? 'Search by address' : 'Search invoices'}
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />
         </div>
+        {isBoardUp && (
+          <div className="bu-history-status-select">
+            <select
+              className="input"
+              aria-label="Status"
+              value={boardUpStatus}
+              onChange={(e) => setBoardUpStatus(e.target.value as BoardUpStatusFilter)}
+            >
+              <option value="all">All statuses</option>
+              <option value="open">Open</option>
+              <option value="done">Done</option>
+              <option value="invoiced">Invoiced</option>
+              <option value="cancelled">Cancelled</option>
+              <option value="emergency">Emergency</option>
+            </select>
+          </div>
+        )}
         <label className="checkbox-row" style={{ alignSelf: 'center' }}>
           <input
             type="checkbox"
@@ -388,7 +562,7 @@ export default function Invoices() {
       ) : visible.length === 0 ? (
         <EmptyState
           title={
-            q || overdueOnly
+            q || overdueOnly || statusFilterActive
               ? 'No invoices match'
               : filter === 'issued'
                 ? 'No issued invoices'
@@ -397,8 +571,8 @@ export default function Invoices() {
                   : 'No invoices'
           }
           body={
-            q || overdueOnly
-              ? 'Try widening the search or clearing the overdue filter.'
+            q || overdueOnly || statusFilterActive
+              ? 'Try widening the search or clearing the filters.'
               : filter === 'issued'
                 ? 'Issued invoices appear here after you print / finalize a draft.'
                 : 'Drafts you save appear here. Invoice numbers are assigned automatically.'
@@ -425,7 +599,15 @@ export default function Invoices() {
               </tr>
             </thead>
             <tbody>
-              {visible.map((d) => (
+              {visible.map((d) => {
+                const bu = d.template === 'boardup' ? asBoardUpDetails(d.boardup_details) : null;
+                const buCounts = bu ? effectiveOpeningCounts(bu) : null;
+                const buSheets = buCounts
+                  ? estimateBoardUp(buCounts.windows, buCounts.doors, buCounts.sliders, buCounts.garageDoors, buCounts.acUnits).sheets
+                  : 0;
+                const buResponseMinutes = bu ? boardUpResponseMinutes(bu.callTime, bu.photoTakenAt) : null;
+                const buCancelMinutes = bu ? boardUpCancelMinutes(d.created_at, bu.cancelledAt) : null;
+                return (
                 <tr key={d.id}>
                   {isOwner && (
                     <td>
@@ -440,6 +622,21 @@ export default function Invoices() {
                     </td>
                   )}
                   <td>
+                    {bu && (
+                      <>
+                        {/* Dan, Dec 13 History card: date upper left, Invoiced
+                            upper right, TODAY badge only on today's cards. */}
+                        <div className="bu-history-top">
+                          <span className="bu-history-date">{d.invoice_date}</span>
+                          {(d.invoice_date ?? '').slice(0, 10) === localToday() && (
+                            <span className="badge bu-history-today">TODAY</span>
+                          )}
+                          {bu.invoiced && (
+                            <span className="badge badge-issued bu-history-invoiced">✓ Invoiced</span>
+                          )}
+                        </div>
+                      </>
+                    )}
                     {d.template === 'commission' && d.property_address ? (
                       <strong>{d.property_address}</strong>
                     ) : d.invoice_number ? (
@@ -475,6 +672,74 @@ export default function Invoices() {
                       <div style={{ fontSize: 13, color: 'var(--muted)' }}>
                         By {creatorEmails[d.created_by]}
                       </div>
+                    )}
+                    {bu && buCounts && (
+                      <>
+                        {bu.streetAddress.trim() && (
+                          <div>
+                            <a
+                              className="bu-history-waze"
+                              href={wazeUrl(bu.streetAddress, bu.city, bu.state)}
+                              target="_blank"
+                              rel="noreferrer"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              {bu.streetAddress}
+                            </a>
+                          </div>
+                        )}
+                        <div className="bu-history-info">
+                          Crew: {bu.crew}
+                          {bu.additionalCrew.trim() ? ` + ${bu.additionalCrew.trim()}` : ''} · Openings:{' '}
+                          {buCounts.total} · Sheets: {buSheets} · Photos: {bu.photos.length}
+                        </div>
+                        {(bu.callPhoto || bu.callTime) && (
+                          <details
+                            className="bu-history-call"
+                            onToggle={(e) => {
+                              if (e.currentTarget.open) void loadCallPhotoUrl(d, bu);
+                            }}
+                          >
+                            <summary>
+                              Call received{bu.callTime ? ` ${formatBoardUpDateTime(bu.callTime)}` : ''}
+                            </summary>
+                            <div className="bu-history-call-body">
+                              {bu.callTime && <div>Call time: {formatBoardUpDateTime(bu.callTime)}</div>}
+                              {buResponseMinutes !== null && (
+                                <div>Response time: {buResponseMinutes} min (call to first picture)</div>
+                              )}
+                              {bu.callPhoto && !bu.callTime && (
+                                <Button
+                                  variant="secondary"
+                                  size="sm"
+                                  className="bu-history-ocr-btn"
+                                  disabled={callOcrBusyId === d.id}
+                                  onClick={() => void readCallTime(d, bu)}
+                                >
+                                  Read the time from the screenshot
+                                </Button>
+                              )}
+                              {callOcrMessages[d.id] && (
+                                <div className="bu-history-ocr-status" aria-live="polite">
+                                  {callOcrMessages[d.id]}
+                                </div>
+                              )}
+                              {bu.callPhoto &&
+                                (callPhotoUrls[d.id] ? (
+                                  <img
+                                    className="bu-history-call-thumb"
+                                    src={callPhotoUrls[d.id]}
+                                    alt="Call picture"
+                                  />
+                                ) : callPhotoErrors[d.id] ? (
+                                  <div className="bu-history-ocr-status">{callPhotoErrors[d.id]}</div>
+                                ) : (
+                                  <div style={{ marginTop: 8 }}>Loading call picture…</div>
+                                ))}
+                            </div>
+                          </details>
+                        )}
+                      </>
                     )}
                   </td>
                   <td>{d.customer_id ? customers[d.customer_id]?.name ?? '—' : d.property_address ?? '—'}</td>
@@ -517,27 +782,25 @@ export default function Invoices() {
                         <span className="badge badge-issued">DONE</span>
                       </div>
                     )}
-                    {d.template === 'boardup' && asBoardUpDetails(d.boardup_details).invoiced && (
+                    {bu && bu.cancelledAt && (
                       <div style={{ marginTop: 4 }}>
-                        <span className="badge badge-issued">✓ Invoiced</span>
+                        <span className="badge badge-void">CANCELLED</span>
+                        <div style={{ marginTop: 2, fontSize: 13, color: 'var(--muted)' }}>
+                          {formatBoardUpDateTime(bu.cancelledAt)}
+                          {buCancelMinutes !== null ? ` · ${buCancelMinutes} min from start` : ''}
+                        </div>
+                        {/* Dan, Dec 13: cancelled time editable from History. */}
+                        <label className="bu-history-cancelled-label">
+                          Cancelled time
+                          <input
+                            className="input bu-history-cancelled-input"
+                            type="datetime-local"
+                            value={isoToLocalInput(bu.cancelledAt)}
+                            onChange={(e) => void updateCancelledTime(d, bu, e.target.value)}
+                          />
+                        </label>
                       </div>
                     )}
-                    {d.template === 'boardup' &&
-                      asBoardUpDetails(d.boardup_details).cancelledAt && (
-                        <div style={{ marginTop: 4 }}>
-                          <span className="badge badge-void">CANCELLED</span>
-                          <div style={{ marginTop: 2, fontSize: 13, color: 'var(--muted)' }}>
-                            {formatBoardUpDateTime(asBoardUpDetails(d.boardup_details).cancelledAt)}
-                            {(() => {
-                              const mins = boardUpCancelMinutes(
-                                d.created_at,
-                                asBoardUpDetails(d.boardup_details).cancelledAt,
-                              );
-                              return mins !== null ? ` · ${mins} min from start` : '';
-                            })()}
-                          </div>
-                        </div>
-                      )}
                     {d.deleted_at && (
                       <div style={{ marginTop: 4, fontSize: 13, color: 'var(--muted)' }}>
                         Deleted {new Date(d.deleted_at).toLocaleDateString()}
@@ -559,12 +822,12 @@ export default function Invoices() {
                     )}{' '}
                     {filter !== 'trash' && d.template === 'boardup' && (
                       <Button variant="ghost" size="sm" onClick={() => toggleInvoiced(d)}>
-                        {asBoardUpDetails(d.boardup_details).invoiced ? '✓ Invoiced' : 'Mark invoiced'}
+                        {bu?.invoiced ? '✓ Invoiced' : 'Mark invoiced'}
                       </Button>
                     )}{' '}
                     {filter !== 'trash' && d.template === 'boardup' && (
                       <Button variant="ghost" size="sm" onClick={() => toggleCancelled(d)}>
-                        {asBoardUpDetails(d.boardup_details).cancelledAt ? 'Undo cancel' : 'Cancel job'}
+                        {bu?.cancelledAt ? 'Undo cancel' : 'Cancel job'}
                       </Button>
                     )}{' '}
                     {isOwner && filter === 'trash' && (
@@ -584,7 +847,8 @@ export default function Invoices() {
                     )}
                   </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         </div>

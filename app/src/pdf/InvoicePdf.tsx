@@ -8,7 +8,9 @@ import {
   boardUpCancelMinutes,
   boardUpOutputRows,
   boardUpPhotoCaption,
+  boardUpResponseMinutes,
   chunkArray,
+  effectiveOpeningCounts,
   estimateBoardUp,
 } from '../lib/boardup';
 
@@ -325,6 +327,7 @@ export function boardUpTimeline(
   endJob: string;
   timeToSite: string;
   callTime: string;
+  responseTime: string;
   cancelled: string;
   timeToCancellation: string;
 } {
@@ -339,6 +342,14 @@ export function boardUpTimeline(
       timeToSite = formatDuration(startDate.getTime() - inputDate.getTime());
     }
   }
+  // Dan, Dec 13: response time is call time to first picture. Only times for
+  // photos still on the job count — a removed picture keeps its taken-at
+  // entry in photoTakenAt but is no longer in `photos`.
+  const jobPhotoTakenAt: Record<string, string> = {};
+  for (const path of d.photos) {
+    if (d.photoTakenAt[path]) jobPhotoTakenAt[path] = d.photoTakenAt[path];
+  }
+  const responseMinutes = boardUpResponseMinutes(d.callTime, jobPhotoTakenAt);
   let timeToCancellation = '';
   if (d.cancelledAt && firstInputIso) {
     const mins = boardUpCancelMinutes(firstInputIso, d.cancelledAt);
@@ -350,9 +361,23 @@ export function boardUpTimeline(
     endJob: withTime.length > 0 ? withTime[withTime.length - 1].takenAt : '',
     timeToSite,
     callTime: d.callTime ? formatIsoDateTime(d.callTime) : '',
+    responseTime: responseMinutes !== null ? `${responseMinutes} min` : '',
     cancelled: d.cancelledAt ? formatIsoDateTime(d.cancelledAt) : '',
     timeToCancellation,
   };
+}
+
+/**
+ * Job date (+ job time, when recorded) for picture page headers.
+ * Dan, Oct 26: every picture page header prints it — pictures-only and the
+ * combined job PDF alike (Phase E).
+ */
+function boardUpJobDateLabel(snap: InvoiceSnapshot): string {
+  const d = asBoardUpDetails(snap.boardup_details);
+  if (!snap.invoice_date) return '';
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(snap.invoice_date);
+  const date = m ? `${parseInt(m[2], 10)}/${parseInt(m[3], 10)}/${m[1]}` : snap.invoice_date;
+  return d.jobTime.trim() ? `${date} ${d.jobTime.trim()}` : date;
 }
 
 /** Photos-only pages for the separate pictures PDF (matches the original's split PDFs). */
@@ -360,16 +385,8 @@ function BoardUpPhotosBody({ snap, photos }: { snap: InvoiceSnapshot; photos: Bo
   const d = asBoardUpDetails(snap.boardup_details);
   /** Property address printed under every photo, matching the source app. */
   const caption = boardUpPhotoCaption(d);
-  // Dan, Oct 26: every picture page header prints the job date (+ time, when recorded).
-  const jobDate = snap.invoice_date
-    ? (() => {
-        const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(snap.invoice_date);
-        const date = m ? `${parseInt(m[2], 10)}/${parseInt(m[3], 10)}/${m[1]}` : snap.invoice_date;
-        return d.jobTime.trim() ? `${date} ${d.jobTime.trim()}` : date;
-      })()
-    : '';
   return (
-    <BoardUpPhotoPages caption={caption} photos={photos} dateLabel={jobDate} />
+    <BoardUpPhotoPages caption={caption} photos={photos} dateLabel={boardUpJobDateLabel(snap)} />
   );
 }
 
@@ -424,7 +441,9 @@ function BoardUpBody({
   includePhotos: boolean;
 }) {
   const d = asBoardUpDetails(snap.boardup_details);
-  const est = estimateBoardUp(d.windows, d.doors, d.sliders, d.garageDoors, d.acUnits);
+  // Dan, Dec 13: counts multiply each measurement row's "How many?" quantity.
+  const counts = effectiveOpeningCounts(d);
+  const est = estimateBoardUp(counts.windows, counts.doors, counts.sliders, counts.garageDoors, counts.acUnits);
   /** Property address printed under every photo, matching the source app. */
   const caption = boardUpPhotoCaption(d);
   /** Robert's 12-line output layout; "Date and time" is when the job came in.
@@ -442,6 +461,7 @@ function BoardUpBody({
     timeline.endJob !== '' ||
     timeline.timeToSite !== '' ||
     timeline.callTime !== '' ||
+    timeline.responseTime !== '' ||
     timeline.cancelled !== '' ||
     timeline.timeToCancellation !== '';
   return (
@@ -479,6 +499,12 @@ function BoardUpBody({
               <Text style={styles.buTimelineValue}>{timeline.callTime}</Text>
             </View>
           )}
+          {timeline.responseTime !== '' && (
+            <View style={styles.buTimelineRow}>
+              <Text style={styles.buTimelineLabel}>Response time</Text>
+              <Text style={styles.buTimelineValue}>{timeline.responseTime}</Text>
+            </View>
+          )}
           {timeline.cancelled !== '' && (
             <View style={styles.buTimelineRow}>
               <Text style={styles.buTimelineLabel}>Cancelled</Text>
@@ -504,7 +530,8 @@ function BoardUpBody({
           SQ FT COVER: {est.sqftCover} · 4×8 SHEETS: {est.sheets}
         </Text>
         <Text style={styles.buEstMeta}>
-          Windows: {d.windows} · Doors: {d.doors} · Sliders / patios: {d.sliders} · Garage doors: {d.garageDoors}
+          Windows: {counts.windows} · Doors: {counts.doors} · Sliders / patios: {counts.sliders} · Garage doors: {counts.garageDoors}
+          {counts.acUnits > 0 ? ` · AC units: ${counts.acUnits}` : ''}
         </Text>
       </View>
       <Text style={styles.buFormula}>{BOARDUP_FORMULA_NOTE}</Text>
@@ -520,7 +547,7 @@ function BoardUpBody({
         </View>
       )}
       {includePhotos && photos.length > 0 && (
-        <BoardUpPhotoPages caption={caption} photos={photos} />
+        <BoardUpPhotoPages caption={caption} photos={photos} dateLabel={boardUpJobDateLabel(snap)} />
       )}
     </View>
   );
